@@ -824,15 +824,15 @@ final class PetScene: NSObject, ObservableObject {
 
     // Lifecycle stop (not a user command) used when the AR view is removed.
     func suspendInteraction() {
+        let wasBusy = fetching || navigationTicket.active || joystickTask != nil || selected != nil
         stopHandTracking()
         cancelFetch()
         companionSessionActive = false
         companionOwnsCommand = false
         companionActivity = ""
         cancelCompanionTimer()
-        let wasNavigating = navigationTicket.active
         cancelNavigation()
-        if wasNavigating && placed && postureTask == nil { showRestLoop() }
+        if wasBusy && placed && postureTask == nil { showRestLoop() }
         stopJoystick(returnToIdle: false)
         finishTask?.cancel()
         commandTask?.cancel()
@@ -1056,7 +1056,7 @@ extension PetScene {
                 guard PetCommandRouter.resolve(intent, profile: self.profile) != nil else { continue }
                 UIImpactFeedbackGenerator(style: .soft).impactOccurred()
                 self.dispatch(intent)
-                self.updateHandStatus(triggered == .head ? "豆豆感受到你的抚摸" : "豆豆伸爪回应")
+                self.updateHandStatus(triggered == .head ? "\(self.profile.name) 感受到你的抚摸" : "\(self.profile.name) 伸爪回应")
             }
         }
     }
@@ -1116,7 +1116,11 @@ extension PetScene {
         let shape = ShapeResource.generateSphere(radius: FetchPolicy.radius)
         ball.collision = CollisionComponent(shapes: [shape])
         let material = PhysicsMaterialResource.generate(friction: 0.60, restitution: 0.52)
-        ball.physicsBody = PhysicsBodyComponent(massProperties: .default, material: material, mode: .dynamic)
+        var body = PhysicsBodyComponent(massProperties: PhysicsMassProperties(shape: shape, mass: 0.06), material: material, mode: .dynamic)
+        body.linearDamping = 0.45
+        body.angularDamping = 0.75
+        let ballBody = body
+        ball.physicsBody = ballBody
         anchor.addChild(ball)
         ball.setPosition(origin, relativeTo: nil)
         ball.physicsMotion = PhysicsMotionComponent(linearVelocity: direction * launch.speed + SIMD3<Float>(0, launch.up, 0))
@@ -1179,7 +1183,7 @@ extension PetScene {
             self.carryTask?.cancel()
             self.carryTask = nil
             ball.collision = CollisionComponent(shapes: [shape])
-            ball.physicsBody = PhysicsBodyComponent(massProperties: .default, material: material, mode: .dynamic)
+            ball.physicsBody = ballBody
             ball.physicsMotion = PhysicsMotionComponent()
             delivered = true
             self.status = "\(self.profile.name) 把球带回来啦"
@@ -1729,6 +1733,7 @@ struct DemoView: View {
                 .background(.ultraThinMaterial, in: Capsule())
                 .padding(.horizontal)
                 if pet.placed {
+                    HStack(spacing: 8) {
                     Button {
                         companionMode.toggle()
                         pet.setCompanionEnabled(companionMode)
@@ -1756,6 +1761,7 @@ struct DemoView: View {
                     .accessibilityHint("点击抛球，滑动改变方向和力度")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { pet.throwBall() }
+                    }
                     Button {
                         handMode.toggle()
                         pet.setHandEnabled(handMode)
