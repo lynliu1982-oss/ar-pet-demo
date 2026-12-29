@@ -2,7 +2,7 @@ name: iOS build check
 on:
   workflow_dispatch:
   push:
-    branches: [main, asset/200k-natural-motion, feature/local-voice-routing, feature/render-look-ab, feature/voice-reaction-corrections, feature/build-9-navigation, feature/build-10-companion, feature/build-11-fetch, feature/build-12-touch, feature/build-13-performance]
+    branches: [main, asset/200k-natural-motion, feature/local-voice-routing, feature/render-look-ab, feature/voice-reaction-corrections, feature/build-9-navigation, feature/build-10-companion, feature/build-11-fetch, feature/build-12-touch, feature/build-13-performance, feature/build-14-layout]
 jobs:
   navigation:
     if: startsWith(github.ref, 'refs/heads/feature/build-')
@@ -31,12 +31,12 @@ jobs:
           swiftc Sources/PetCommandModel.swift Sources/PetNavigation.swift Sources/PetCompanionPolicy.swift Tests/PetCompanionPolicyTests.swift -o "$RUNNER_TEMP/arpet-companion-tests"
           "$RUNNER_TEMP/arpet-companion-tests"
       - name: Test fetch policy
-        if: github.ref == 'refs/heads/feature/build-11-fetch' || (github.ref == 'refs/heads/feature/build-12-touch' || github.ref == 'refs/heads/feature/build-13-performance')
+        if: github.ref == 'refs/heads/feature/build-11-fetch' || (github.ref == 'refs/heads/feature/build-12-touch' || (github.ref == 'refs/heads/feature/build-13-performance' || github.ref == 'refs/heads/feature/build-14-layout'))
         run: |
           swiftc Sources/PetNavigation.swift Sources/PetFetchPolicy.swift Tests/PetFetchPolicyTests.swift -o "$RUNNER_TEMP/arpet-fetch-tests"
           "$RUNNER_TEMP/arpet-fetch-tests"
       - name: Test touch policy
-        if: (github.ref == 'refs/heads/feature/build-12-touch' || github.ref == 'refs/heads/feature/build-13-performance')
+        if: (github.ref == 'refs/heads/feature/build-12-touch' || (github.ref == 'refs/heads/feature/build-13-performance' || github.ref == 'refs/heads/feature/build-14-layout'))
         run: |
           swiftc Sources/PetTouchPolicy.swift Tests/PetTouchPolicyTests.swift -o "$RUNNER_TEMP/arpet-touch-tests"
           "$RUNNER_TEMP/arpet-touch-tests"

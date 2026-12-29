@@ -1649,61 +1649,14 @@ struct DemoView: View {
         }
     }
     var body: some View {
-        ZStack {
+        GeometryReader { geometry in
+        ZStack(alignment: .top) {
             ARCameraView(pet: pet).ignoresSafeArea()
                 .overlay(alignment: .leading) {
                     if pet.navigationDebug { NavDebugView(state: pet.navigationOverlay) }
                 }
             VStack(spacing: 12) {
-                HStack {
-                    Button {
-                        voice.stop()
-                        editedName = petName
-                        editedLocale = speechLocale
-                        showPetSettings = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(petName).font(.headline.weight(.semibold)).lineLimit(1)
-                            Image(systemName: "pencil").font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(.white)
-                    }
-                    .accessibilityLabel("设置宠物名字和语音语言")
-                    Spacer(minLength: 4)
-                    Button {
-                        if voice.active || voice.starting {
-                            voiceAutoEnabled = false
-                            voice.stop()
-                        } else {
-                            voiceAutoEnabled = true
-                            startVoiceIfNeeded()
-                        }
-                    } label: {
-                        Image(systemName: voice.active || voice.starting ? "mic.fill" : "mic.slash")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(voice.active ? .green : .white)
-                            .frame(width: 40, height: 40)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-                    .disabled(!pet.placed)
-                    .opacity(pet.placed ? 1 : 0.45)
-                    .accessibilityLabel(voice.active || voice.starting ? "停止语音监听" : "开启本地语音指令")
-                    Button { showCredits = true } label: {
-                        Image(systemName: "info.circle")
-                            .font(.system(size: 17, weight: .semibold))
-                            .frame(width: 40, height: 40)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-                    .accessibilityLabel("素材鸣谢")
-                    Button(action: pet.reset) {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 17, weight: .semibold))
-                            .frame(width: 40, height: 40)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-                    .accessibilityLabel("重新放置")
-                }
-                .padding(.horizontal, 18)
+
                 HStack(spacing: 7) {
                     Text(pet.status)
                         .font(.subheadline)
@@ -1754,6 +1707,7 @@ struct DemoView: View {
                         Label(pet.companionActivity.isEmpty ? (companionMode ? "自主陪伴 · 开" : "自主陪伴 · 关") : pet.companionActivity,
                               systemImage: companionMode ? "heart.fill" : "heart")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1).minimumScaleFactor(0.7)
                             .foregroundStyle(companionMode ? .yellow : .white)
                             .padding(.horizontal, 12).padding(.vertical, 8)
                             .background(.ultraThinMaterial, in: Capsule())
@@ -1763,6 +1717,7 @@ struct DemoView: View {
                     HStack(spacing: 8) {
                         Text(pet.fetching ? "捡球中…" : "滑动抛球")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1).minimumScaleFactor(0.7)
                         Image(systemName: "tennisball.fill").foregroundStyle(.orange)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 9)
@@ -1777,17 +1732,22 @@ struct DemoView: View {
                     .accessibilityAction { pet.throwBall() }
                     }
                     }
+                    .padding(.horizontal, 12)
+                    .frame(width: geometry.size.width)
                     Button {
                         handMode.toggle()
                         pet.setHandEnabled(handMode)
                     } label: {
                         Label(pet.handStatus, systemImage: "hand.raised.fill")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1).minimumScaleFactor(0.7)
                             .foregroundStyle(handMode ? .green : .white)
                             .padding(.horizontal, 12).padding(.vertical, 8)
                             .background(.ultraThinMaterial, in: Capsule())
                     }
                     .accessibilityLabel(handMode ? "关闭手势互动" : "开启手势互动")
+                    .padding(.horizontal, 12)
+                    .frame(width: geometry.size.width)
                     VStack(alignment: .leading, spacing: 5) {
                         Label(voice.status, systemImage: voice.active ? "waveform" : "mic.slash")
                             .font(.caption2.weight(.semibold))
@@ -1847,15 +1807,70 @@ struct DemoView: View {
                         }
                     }
                     }
-                    .frame(width: 67, height: 365)
+                    .frame(width: 67, height: min(365, max(120, geometry.size.height * 0.40)))
                     .padding(.trailing, 12)
                 }
                 Spacer(minLength: 0)
                 DirectionJoystick(enabled: pet.placed, onMove: { pet.dispatch(.joystick($0)) }, onEnd: { pet.dispatch(.joystickEnd) })
                 .frame(maxWidth: .infinity)
             }
-            .padding(.top, 5)
+            .padding(.top, 53)
             .padding(.bottom, 15)
+            .frame(width: geometry.size.width, height: geometry.size.height)
+                HStack(spacing: 8) {
+                    Button {
+                        voice.stop()
+                        editedName = petName
+                        editedLocale = speechLocale
+                        showPetSettings = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(petName).font(.headline.weight(.semibold)).lineLimit(1).truncationMode(.tail)
+                            Image(systemName: "pencil").font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                    }
+                    .accessibilityLabel("设置宠物名字和语音语言")
+                    Spacer(minLength: 4)
+                    Button {
+                        if voice.active || voice.starting {
+                            voiceAutoEnabled = false
+                            voice.stop()
+                        } else {
+                            voiceAutoEnabled = true
+                            startVoiceIfNeeded()
+                        }
+                    } label: {
+                        Image(systemName: voice.active || voice.starting ? "mic.fill" : "mic.slash")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(voice.active ? .green : .white)
+                            .frame(width: 40, height: 40)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .disabled(!pet.placed)
+                    .opacity(pet.placed ? 1 : 0.45)
+                    .accessibilityLabel(voice.active || voice.starting ? "停止语音监听" : "开启本地语音指令")
+                    Button { showCredits = true } label: {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(width: 40, height: 40)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .accessibilityLabel("素材鸣谢")
+                    Button(action: pet.reset) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(width: 40, height: 40)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .accessibilityLabel("重新放置")
+                    .layoutPriority(2)
+                }
+                .padding(.horizontal, 18)
+                .frame(width: geometry.size.width, alignment: .center)
+                .padding(.top, 5)
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
         .sheet(isPresented: $showPetSettings) {
             NavigationStack {
