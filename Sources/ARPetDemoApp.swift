@@ -17,7 +17,7 @@ struct ARPetDemoApp: App {
 }
 
 enum PetAction: String, CaseIterable, Identifiable {
-    case walk, run, jump, turnHead, paw, bark, lieDown, roll, spin
+    case walk, run, jump, turnHead, paw, bark, lieDown, roll, spin, scratchEar, shakeOff, playBow
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -30,6 +30,9 @@ enum PetAction: String, CaseIterable, Identifiable {
         case .lieDown: return "趴下"
         case .roll: return "卧倒"
         case .spin: return "转圈"
+        case .scratchEar: return "挠耳朵"
+        case .shakeOff: return "抖毛"
+        case .playBow: return "邀请玩耍"
         }
     }
     var icon: String {
@@ -43,6 +46,9 @@ enum PetAction: String, CaseIterable, Identifiable {
         case .lieDown: return "moon.zzz.fill"
         case .roll: return "arrow.uturn.backward"
         case .spin: return "arrow.clockwise"
+        case .scratchEar: return "ear"
+        case .shakeOff: return "waveform"
+        case .playBow: return "heart.fill"
         }
     }
     var duration: Double {
@@ -56,6 +62,9 @@ enum PetAction: String, CaseIterable, Identifiable {
         case .lieDown: return 2.5
         case .roll: return 8.0
         case .spin: return 3.5
+        case .scratchEar: return 3.333333
+        case .shakeOff: return 3.708333
+        case .playBow: return 4.125
         }
     }
     // Measured from contact-phase toe motion in the original 24 fps rig.
@@ -765,7 +774,7 @@ struct DemoView: View {
                 HStack {
                     Spacer(minLength: 0)
                     VStack(spacing: 9) {
-                        ForEach([PetAction.jump, .paw, .lieDown, .roll, .spin, .turnHead, .bark]) { action in
+                        ForEach([PetAction.jump, .paw, .lieDown, .roll, .scratchEar, .shakeOff, .playBow]) { action in
                             Button { pet.play(action) } label: {
                                 VStack(spacing: 3) {
                                     Image(systemName: action.icon)
@@ -802,6 +811,7 @@ struct DemoView: View {
                         Link("CC BY 4.0", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
                         Text("骨骼动作经过截取、重定向、姿态对齐和地面接触调整。优化下载由 paprika3D 提供。")
                         Link("Ultimate Animated Animals – Quaternius (CC0)", destination: URL(string: "https://quaternius.com/packs/ultimateanimatedanimals.html")!)
+                        Link("Mesh2Motion (CC0) – Scratch Ear, Shake Off, Play Bow", destination: URL(string: "https://github.com/Mesh2Motion/mesh2motion-app")!)
                     }
                 }
                 .navigationTitle("素材鸣谢")
