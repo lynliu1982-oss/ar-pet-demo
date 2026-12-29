@@ -79,6 +79,8 @@ final class PetScene: NSObject, ObservableObject {
     private var models: [String: Entity] = [:]
     private var playback: AnimationPlaybackController?
     private var finishTask: Task<Void, Never>?
+    private var joystickTask: Task<Void, Never>?
+    private var joystickInput = SIMD2<Float>(repeating: 0)
     private var started = false
 
     func start() {
@@ -184,7 +186,7 @@ final class PetScene: NSObject, ObservableObject {
     private func playIdle() {
         selected = nil
         if show("idle", loop: true) {
-            status = "狗狗已放置 · 轻点地面让它走过去"
+            status = "拖动摇杆控制狗狗 · 也可轻点地面"
         }
     }
 
@@ -269,6 +271,7 @@ final class PetScene: NSObject, ObservableObject {
 
     private func walkOrRun(_ action: PetAction, angle: Float, distance: Float) {
         guard placed, action.speed > 0 else { return }
+        stopJoystick(returnToIdle: false)
         finishTask?.cancel()
         stopBark()
         mover.stopAllAnimations(recursive: false)
@@ -320,8 +323,99 @@ final class PetScene: NSObject, ObservableObject {
         }
     }
 
+    // Screen-relative joystick direction: pushing up follows the camera's
+    // horizontal forward vector; the dog then senses from its own location.
+    func setJoystick(_ input: SIMD2<Float>) {
+        guard placed else { return }
+        let magnitude = simd_length(input)
+        if magnitude < 0.12 {
+            stopJoystick()
+            return
+        }
+        joystickInput = magnitude > 1 ? input / magnitude : input
+        guard joystickTask == nil else { return }
+        finishTask?.cancel()
+        stopBark()
+        mover.stopAllAnimations(recursive: false)
+        joystickTask = Task { @MainActor [weak self] in
+            var last = CACurrentMediaTime()
+            var lastCheck = 0.0
+            var lastDesired: Float?
+            var safeAngle: Float?
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 16_666_667)
+                guard !Task.isCancelled, let self, self.placed else { return }
+                let now = CACurrentMediaTime()
+                let dt = Float(min(max(0, now - last), 0.05))
+                last = now
+                let input = self.joystickInput
+                let power = min(1, simd_length(input))
+                if power < 0.12 { continue }
+                var cameraForward = SIMD3<Float>(0, 0, -1)
+                if let camera = self.view.session.currentFrame?.camera.transform {
+                    let projected = SIMD3<Float>(-camera.columns.2.x, 0, -camera.columns.2.z)
+                    if simd_length(projected) > 0.05 { cameraForward = simd_normalize(projected) }
+                }
+                let cameraRight = SIMD3<Float>(-cameraForward.z, 0, cameraForward.x)
+                let worldDirection = simd_normalize(cameraRight * input.x + cameraForward * input.y)
+                let desired = atan2(worldDirection.x, worldDirection.z)
+                let running = power > 0.78
+                let action: PetAction = running ? .run : .walk
+                let intensity = (power - 0.12) / 0.88
+                // Keep gait playback at the same speed as physical translation.
+                let metersPerSecond: Float = running ? (1.0 + 0.9 * intensity) : (0.22 + 0.72 * intensity)
+                let nativeSpeed: Float = running ? 4.2 : 0.94
+                let animationRate = metersPerSecond / nativeSpeed
+                let angleChanged: Bool
+                if let previous = lastDesired {
+                    let delta = desired - previous
+                    angleChanged = abs(atan2(sin(delta), cos(delta))) > 0.18
+                } else { angleChanged = true }
+                if angleChanged || now - lastCheck > 0.12 {
+                    let position = self.mover.position(relativeTo: nil)
+                    let offsets: [Float] = [0, .pi / 6, -.pi / 6, .pi / 3, -.pi / 3, .pi / 2, -.pi / 2]
+                    safeAngle = offsets.first(where: { self.pathClear(from: position, angle: desired + $0, distance: max(0.18, metersPerSecond * 0.20)) }).map { desired + $0 }
+                    lastCheck = now
+                    lastDesired = desired
+                }
+                guard let angle = safeAngle else {
+                    if self.selected != nil { self.playIdle() }
+                    let message = "前方有障碍 · 请改变方向"
+                    if self.status != message { self.status = message }
+                    continue
+                }
+                self.mover.orientation = simd_quatf(angle: angle, axis: SIMD3<Float>(0, 1, 0))
+                if self.selected != action {
+                    guard self.show(action.rawValue, loop: true, speed: animationRate) else {
+                        self.stopJoystick(returnToIdle: false)
+                        return
+                    }
+                    self.selected = action
+                } else {
+                    self.playback?.speed = animationRate
+                }
+                self.mover.position += self.heading(angle) * (metersPerSecond * dt)
+                let delta = angle - desired
+                let avoiding = abs(atan2(sin(delta), cos(delta))) > 0.1
+                let message = avoiding ? "正在绕开障碍" : (running ? "摇杆控制 · 跑" : "摇杆控制 · 走")
+                if self.status != message { self.status = message }
+            }
+        }
+    }
+
+    func stopJoystick(returnToIdle: Bool = true) {
+        joystickInput = SIMD2<Float>(repeating: 0)
+        let wasActive = joystickTask != nil
+        joystickTask?.cancel()
+        joystickTask = nil
+        if wasActive && returnToIdle && placed {
+            playIdle()
+        }
+    }
+
     func play(_ action: PetAction) {
         guard placed else { return }
+        stopJoystick(returnToIdle: false)
         if action.speed > 0 {
             let forward = mover.orientation.act(SIMD3<Float>(0, 0, 1))
             walkOrRun(action, angle: atan2(forward.x, forward.z), distance: action.distance)
@@ -347,6 +441,7 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     func reset() {
+        stopJoystick(returnToIdle: false)
         finishTask?.cancel()
         stopBark()
         playback?.stop()
@@ -369,6 +464,68 @@ struct ARCameraView: UIViewRepresentable {
         return pet.view
     }
     func updateUIView(_ uiView: ARView, context: Context) {}
+}
+
+struct DirectionJoystick: View {
+    let enabled: Bool
+    let onMove: (SIMD2<Float>) -> Void
+    let onEnd: () -> Void
+    @State private var knob = CGSize.zero
+    private let diameter: CGFloat = 112
+    private let travel: CGFloat = 36
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(.ultraThinMaterial)
+                .overlay(Circle().strokeBorder(.white.opacity(0.30), lineWidth: 1))
+            Image(systemName: "arrow.up")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.65))
+                .offset(y: -44)
+            Image(systemName: "arrow.down")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.65))
+                .offset(y: 44)
+            Image(systemName: "arrow.left")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.65))
+                .offset(x: -44)
+            Image(systemName: "arrow.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.65))
+                .offset(x: 44)
+            Circle()
+                .fill(Color.yellow)
+                .frame(width: 39, height: 39)
+                .shadow(color: .black.opacity(0.25), radius: 5, y: 2)
+                .offset(knob)
+        }
+        .frame(width: diameter, height: diameter)
+        .contentShape(Circle())
+        .opacity(enabled ? 1 : 0.45)
+        .allowsHitTesting(enabled)
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    let x = value.location.x - diameter / 2
+                    let y = value.location.y - diameter / 2
+                    let length = sqrt(x * x + y * y)
+                    let scale = length > travel ? travel / length : 1
+                    knob = CGSize(width: x * scale, height: y * scale)
+                    onMove(SIMD2<Float>(Float(knob.width / travel), Float(-knob.height / travel)))
+                }
+                .onEnded { _ in
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.75)) { knob = .zero }
+                    onEnd()
+                }
+        )
+        .onChange(of: enabled) { value in
+            if !value { knob = .zero; onEnd() }
+        }
+        .accessibilityLabel("狗狗移动摇杆")
+        .accessibilityHint("拖动以控制方向和速度，松手停下")
+    }
 }
 
 struct DemoView: View {
@@ -397,6 +554,18 @@ struct DemoView: View {
                     .background(.ultraThinMaterial, in: Capsule())
                     .padding(.horizontal)
                 Spacer()
+                HStack(spacing: 14) {
+                    DirectionJoystick(enabled: pet.placed, onMove: { pet.setJoystick($0) }, onEnd: { pet.stopJoystick() })
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("移动控制").font(.caption.weight(.semibold))
+                        Text("轻推走 · 重推跑\n松手停止").font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
                 HStack(spacing: 7) {
                     ForEach(PetAction.allCases) { action in
                         Button {
@@ -425,5 +594,6 @@ struct DemoView: View {
             .padding(.top, 5)
             .padding(.bottom, 15)
         }
+        .onDisappear { pet.stopJoystick() }
     }
 }
