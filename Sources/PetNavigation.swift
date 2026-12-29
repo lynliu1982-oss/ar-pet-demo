@@ -302,3 +302,24 @@ struct NavStride {
         return min(remaining,speed * dt)
     }
 }
+
+// Final authority for translation. A stopped/replaced command, stale scan,
+// tracking loss or unsafe step cannot update the entity, even after a late result.
+enum NavAdvance: Equatable {
+    case move(NavPoint)
+    case wait
+    case stop
+}
+
+extension NavTicket {
+    func advance(_ id: UInt64, on grid: NavGrid, age: TimeInterval, tracking: Bool,
+                 from current: NavPoint, toward end: NavPoint, length: Float) -> NavAdvance {
+        guard accepts(id), tracking, age >= 0, age < 0.65,
+              length.isFinite, length >= 0, length <= 0.05 else { return .stop }
+        if age > 0.28 || length == 0 { return .wait }
+        let distance = navDistance(current,end)
+        guard distance > 0 else { return .wait }
+        let next = current + (end - current) * min(1,length / distance)
+        return grid.clear(current,next) ? .move(next) : .stop
+    }
+}

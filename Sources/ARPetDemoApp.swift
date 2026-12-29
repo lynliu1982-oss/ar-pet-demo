@@ -671,6 +671,10 @@ final class PetScene: NSObject, ObservableObject {
         if case .vocalize(let sound) = behavior, sound == .meow || sound == .chirp {
             return "未执行：该物种的声画资源尚未安装"
         }
+        if case .come = behavior, !canNavigate {
+            stopCommand(message: "自动寻路需要 LiDAR 与场景深度 · 请使用摇杆")
+            return "未执行：设备不支持自动寻路"
+        }
         if case .come = behavior, view.session.currentFrame == nil { return "未执行：暂时无法定位主人" }
         dispatch(intent)
         return "已下达：\(behavior.commandTitle)"
@@ -741,7 +745,7 @@ final class PetScene: NSObject, ObservableObject {
             return
         }
         // End the original gait before the standing-aligned silent head lift.
-        guard show("lookUp", loop: false) else { playIdle(); return }
+        guard show("lookUp", loop: false) else { playIdle(since: arrival); return }
         status = "\(profile.name) 正在看你"
         try? await Task.sleep(nanoseconds: 2_340_000_000)
         guard !Task.isCancelled else { return }
@@ -1050,7 +1054,7 @@ private extension PetScene {
                 guard let update, now - update.time <= 0.5 else { status = scanHint; return nil }
                 review = update
                 let ownerMoved = goal.isOwner && (navDistance(owner,goal.position) > 0.24 ||
-                    !update.grid.canGreet(path.last ?? dog,owner))
+                    (update.valid && !update.grid.canGreet(path.last ?? dog,owner)))
                 if goal.isOwner && (ownerMoved || path.isEmpty) { goal = .owner(owner) }
                 if path.isEmpty || !update.valid || ownerMoved {
                     if !path.isEmpty {
@@ -1127,12 +1131,14 @@ private extension PetScene {
                     let speed = PetAction.walk.speed
                     let step = gait.step(remaining: distance,yawError: steering.error,delta: dt,cruise: speed)
                     playback?.speed = max(steering.error >= 0.12 ? 0.28 : 0.08,gait.speed / speed)
-                    if step > 0 {
-                        let next = dog + delta * (step / distance)
-                        guard map.grid.clear(dog,next) else {
-                            status = "脚下通路已失效 · 狗狗停下了"
-                            return nil
-                        }
+                    let decision = navigationTicket.advance(id,on: map.grid,age: age,tracking: anchor?.isAnchored == true,
+                                                            from: dog,toward: point,length: step)
+                    switch decision {
+                    case .stop:
+                        status = "脚下通路已失效 · 狗狗停下了"
+                        return nil
+                    case .wait: break
+                    case .move(let next):
                         mover.setPosition(SIMD3<Float>(next.x,position.y,next.y),relativeTo: nil)
                         lastProgress = now
                     }

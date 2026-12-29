@@ -142,8 +142,10 @@ actor NavMapper {
             let h = transform.columns.3.y - ground
             if h <= NavPolicy.floorTolerance || h > NavPolicy.height { return }
         }
+        let vertices = geometry.vertices
+        let indices = geometry.triangleIndices
         func point(_ i: Int) -> SIMD3<Float> {
-            let p = geometry.vertices[Int(geometry.triangleIndices[i])]
+            let p = vertices[Int(indices[i])]
             let v = transform * SIMD4<Float>(p,1)
             return SIMD3<Float>(v.x,v.y - ground,v.z)
         }
@@ -182,12 +184,9 @@ actor NavMapper {
                 let cx = ((Float(x)+0.5)*sx - k.columns.2.x) / k.columns.0.x
                 let p = snapshot.transform * SIMD4<Float>(cx*d,cy*d,-d,1)
                 let height = p.y - snapshot.ground
-                let cell = NavCell(NavPoint(p.x,p.z))
-                if height > NavPolicy.floorTolerance && height <= NavPolicy.height {
-                    samples.blocked.insert(cell)
-                } else if abs(height) < 0.035 {
-                    samples.floor.insert(cell)
-                }
+                let location = NavPoint(p.x,p.z)
+                samples.obstacle(at: location,bottom: height,top: height)
+                if abs(height) < 0.035 { samples.floor.insert(NavCell(location)) }
             }
         }
         return usable >= 12 ? samples : nil

@@ -99,6 +99,60 @@ enum PetNavigationTests {
             distance -= step
         }
         precondition(distance == 0)
+        // Drive repeated frame steps with the same gate as PetScene. Inject an
+        // obstacle after leaving the origin, then replay cancellation in motion.
+        var control = NavTicket()
+        let run = control.begin()
+        var cursor = start
+        var waypoints = Array(direct.dropFirst())
+        var velocity = NavStride()
+        var currentMap = open
+        var detoured = false
+        for tick in 0..<900 {
+            if tick == 60 {
+                precondition(cursor.x > 0.6 && cursor.x < 1.0)
+                var handoff = control
+                let inFlight = handoff.advance(run,on: open,age: 0.05,tracking: true,
+                                               from: cursor,toward: end,length: 0.015)
+                guard case .move = inFlight else { preconditionFailure("Expected motion before takeover") }
+                handoff.cancel()
+                precondition(handoff.advance(run,on: open,age: 0.05,tracking: true,
+                                             from: cursor,toward: end,length: 0.015) == .stop)
+                currentMap = changed
+                precondition(!currentMap.valid(from: cursor,via: waypoints))
+                guard let replacement = currentMap.route(from: cursor,to: .point(end)) else {
+                    preconditionFailure("Could not route around a new table")
+                }
+                precondition(replacement.first == cursor && replacement.last == end)
+                waypoints = Array(replacement.dropFirst())
+                velocity = NavStride()
+                detoured = true
+            }
+            guard let target = waypoints.first else { break }
+            let left = navDistance(cursor,target)
+            if left < 0.0005 { waypoints.removeFirst(); continue }
+            let distance = velocity.step(remaining: left,yawError: 0,delta: 1/60,cruise: 0.94)
+            let proposal = control.advance(run,on: currentMap,age: 0.08,tracking: true,
+                                           from: cursor,toward: target,length: distance)
+            guard case .move(let nextPoint) = proposal else { preconditionFailure("Stopped on a valid route") }
+            precondition(navDistance(cursor,nextPoint) <= 0.016)
+            cursor = nextPoint
+        }
+        precondition(detoured && waypoints.isEmpty && navDistance(end,cursor) < 0.001)
+        func attempt(_ age: TimeInterval, _ tracking: Bool) -> NavAdvance {
+            control.advance(run,on: open,age: age,tracking: tracking,from: cursor,toward: start,length: 0.015)
+        }
+        precondition(attempt(0.4,true) == .wait && attempt(0.7,true) == .stop)
+        precondition(attempt(0.1,false) == .stop)
+        guard case .move = attempt(0.1,true) else { preconditionFailure() }
+        control.cancel() // joystick input while a previous scan is still outstanding
+        precondition(attempt(0.1,true) == .stop)
+        _ = control.begin()
+        precondition(attempt(0.1,true) == .stop)
+        let obstructed = NavGrid(corner)
+        precondition(!obstructed.valid(from: P(0.7,0),via: [end]))
+        precondition(obstructed.route(from: P(0.7,0),to: .point(end)) == nil)
+        print("PASS: mid-walk detour, full closure, stale data, tracking loss, joystick and late completion")
         print("PASS: mesh rasterization, depth persistence and gait bounds")
         print("PASS: straight, four legs, dynamic invalidation, L-wall, blocked, unknown, corner, clearance, recall, downgrade and interruption")
     }
