@@ -16,74 +16,11 @@ struct ARPetDemoApp: App {
     }
 }
 
-enum PetAction: String, CaseIterable, Identifiable {
-    case walk, run, jump, turnHead, paw, bark, lieDown, roll, spin, scratchEar, shakeOff, playBow
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .walk: return "走"
-        case .run: return "跑"
-        case .jump: return "跳"
-        case .turnHead: return "转头"
-        case .paw: return "握手"
-        case .bark: return "叫"
-        case .lieDown: return "趴下"
-        case .roll: return "卧倒"
-        case .spin: return "转圈"
-        case .scratchEar: return "挠耳朵"
-        case .shakeOff: return "抖毛"
-        case .playBow: return "邀请玩耍"
-        }
-    }
-    var icon: String {
-        switch self {
-        case .walk: return "figure.walk"
-        case .run: return "figure.run"
-        case .jump: return "arrow.up"
-        case .turnHead: return "arrow.left.and.right"
-        case .paw: return "pawprint.fill"
-        case .bark: return "speaker.wave.2.fill"
-        case .lieDown: return "moon.zzz.fill"
-        case .roll: return "arrow.uturn.backward"
-        case .spin: return "arrow.clockwise"
-        case .scratchEar: return "ear"
-        case .shakeOff: return "waveform"
-        case .playBow: return "heart.fill"
-        }
-    }
-    var duration: Double {
-        switch self {
-        case .walk: return 1.34
-        case .run: return 0.94
-        case .jump: return 1.5
-        case .turnHead: return 2.0
-        case .paw: return 4.0
-        case .bark: return 1.15
-        case .lieDown: return 2.5
-        case .roll: return 8.0
-        case .spin: return 3.5
-        case .scratchEar: return 3.333333
-        case .shakeOff: return 3.708333
-        case .playBow: return 4.125
-        }
-    }
-    // Measured from contact-phase toe motion in the original 24 fps rig.
-    // walk: ~0.94 m/s and run: ~4.2 m/s at native playback rate.
-    var playbackRate: Float { self == .run ? 0.45 : 1.0 }
-    var speed: Float {
-        switch self {
-        case .walk: return 0.94
-        case .run: return 4.2 * playbackRate
-        default: return 0
-        }
-    }
-    var distance: Float { speed * Float(duration) }
-}
-
 @MainActor
 final class PetScene: NSObject, ObservableObject {
     @Published var placed = false
     @Published var selected: PetAction?
+    @Published private(set) var profile = PetProfile.demoDog
     @Published var status = "缓慢移动手机扫描地面，再轻点地面放置狗狗"
     let view = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
     private var anchor: AnchorEntity?
@@ -146,7 +83,7 @@ final class PetScene: NSObject, ObservableObject {
             offset.y = 0
             let distance = simd_length(offset)
             guard distance > 0.15 else { return }
-            walkOrRun(.walk, angle: atan2(offset.x, offset.z), distance: min(distance, 3.0))
+            dispatch(.moveTo(world))
             return
         }
         // A translation-only anchor keeps the dog's local Y vertical and
@@ -320,8 +257,12 @@ final class PetScene: NSObject, ObservableObject {
             return
         }
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try AVAudioSession.sharedInstance().setActive(true)
+            let session = AVAudioSession.sharedInstance()
+            // Do not switch the mic off while an on-device recognition session is active.
+            if session.category != .playAndRecord {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+            }
             if barkResource == nil {
                 barkResource = try AudioFileResource.load(contentsOf: url, withName: "dog-bark",
                                                           inputMode: .spatial, loadingStrategy: .preload, shouldLoop: false)
@@ -457,7 +398,7 @@ final class PetScene: NSObject, ObservableObject {
 
     // Screen-relative joystick direction: pushing up follows the camera's
     // horizontal forward vector; the dog then senses from its own location.
-    func setJoystick(_ input: SIMD2<Float>) {
+    private func setJoystick(_ input: SIMD2<Float>) {
         guard placed else { return }
         let magnitude = simd_length(input)
         if magnitude < 0.12 {
@@ -545,7 +486,7 @@ final class PetScene: NSObject, ObservableObject {
         }
     }
 
-    func stopJoystick(returnToIdle: Bool = true) {
+    private func stopJoystick(returnToIdle: Bool = true) {
         joystickInput = SIMD2<Float>(repeating: 0)
         let wasActive = joystickTask != nil
         joystickTask?.cancel()
@@ -556,7 +497,140 @@ final class PetScene: NSObject, ObservableObject {
         }
     }
 
-    func play(_ action: PetAction) {
+
+    func configurePetName(_ name: String) {
+        guard LocalPetCommandParser.validName(name) else { return }
+        profile.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // All external movement, button and voice commands enter here.
+    func dispatch(_ intent: PetIntent) {
+        guard placed else { return }
+        guard let behavior = PetCommandRouter.resolve(intent, profile: profile) else {
+            status = "该宠物暂不支持这个动作"
+            return
+        }
+        switch behavior {
+        case .play(let action): play(action)
+        case .joystick(let input): setJoystick(input)
+        case .joystickEnd: stopJoystick()
+        case .stop: stopCommand()
+        case .sit: requestSit()
+        case .come:
+            guard let camera = view.session.currentFrame?.camera.transform else {
+                status = "暂时无法定位你的位置"
+                return
+            }
+            let target = SIMD3<Float>(camera.columns.3.x, camera.columns.3.y, camera.columns.3.z)
+            requestMove(to: target, stoppingDistance: 0.7, travelLimit: 5.0)
+        case .moveTo(let target):
+            requestMove(to: target, stoppingDistance: 0.15, travelLimit: 3.0)
+        case .vocalize(let sound):
+            respondToOwner(sound)
+        }
+    }
+
+    private func requestMove(to target: SIMD3<Float>, stoppingDistance: Float, travelLimit: Float) {
+        let current = mover.position(relativeTo: nil)
+        var offset = target - current
+        offset.y = 0
+        let distance = simd_length(offset)
+        if distance <= stoppingDistance {
+            stopCommand()
+            status = "\(profile.name) 已经在你身边"
+            return
+        }
+        walkOrRun(.walk, angle: atan2(offset.x, offset.z), distance: min(distance - stoppingDistance, travelLimit))
+    }
+
+    private func stopCommand() {
+        stopJoystick(returnToIdle: false)
+        cancelInactivity()
+        finishTask?.cancel()
+        commandTask?.cancel()
+        stopBark()
+        mover.stopAllAnimations(recursive: false)
+        commandTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let pending = self.postureTask { await pending.value }
+            guard !Task.isCancelled, self.placed else { return }
+            self.showRestLoop()
+            self.scheduleInactivity()
+        }
+    }
+
+    private func requestSit() {
+        stopJoystick(returnToIdle: false)
+        cancelInactivity()
+        finishTask?.cancel()
+        commandTask?.cancel()
+        stopBark()
+        commandTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let pending = self.postureTask { await pending.value }
+            guard !Task.isCancelled, self.placed else { return }
+            if self.posture == .lying { await self.changePosture("riseFromLie", to: .sitting) }
+            if self.posture == .standing { await self.changePosture("sitDown", to: .sitting) }
+            guard !Task.isCancelled, self.posture == .sitting else { return }
+            self.showRestLoop()
+            self.scheduleInactivity()
+        }
+    }
+
+    private func respondToOwner(_ sound: PetVocalization) {
+        stopJoystick(returnToIdle: false)
+        cancelInactivity()
+        finishTask?.cancel()
+        commandTask?.cancel()
+        stopBark()
+        commandTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let pending = self.postureTask { await pending.value }
+            guard !Task.isCancelled, self.placed else { return }
+            self.showRestLoop()
+            self.status = "\(self.profile.name) 听到了"
+            switch sound {
+            case .bark:
+                // Existing recording contains the dog's two barks. Do not force a posture change.
+                self.playBark()
+            case .meow, .chirp:
+                // No cat/bird model or audio is shipped yet; don't substitute a dog sound.
+                self.status = "该物种的声音资源尚未安装"
+            case .silent: break
+            }
+            // The dog can respond while seated/lying. While standing, turn gradually to face the owner.
+            if self.posture == .standing, let camera = self.view.session.currentFrame?.camera.transform {
+                let current = self.mover.position(relativeTo: nil)
+                let dx = camera.columns.3.x - current.x
+                let dz = camera.columns.3.z - current.z
+                if abs(dx) + abs(dz) > 0.1 {
+                    let desired = atan2(dx, dz)
+                    var previous = CACurrentMediaTime()
+                    for _ in 0..<90 {
+                        try? await Task.sleep(nanoseconds: 16_666_667)
+                        guard !Task.isCancelled, self.placed else { return }
+                        let now = CACurrentMediaTime()
+                        let err = self.steerToward(desired, dt: Float(min(0.05, now - previous))).error
+                        if err < 0.025 { break }
+                        previous = now
+                    }
+                }
+            }
+            guard !Task.isCancelled else { return }
+            self.scheduleInactivity()
+        }
+    }
+
+    // Lifecycle stop (not a user command) used when the AR view is removed.
+    func suspendInteraction() {
+        stopJoystick(returnToIdle: false)
+        finishTask?.cancel()
+        commandTask?.cancel()
+        cancelInactivity()
+        stopBark()
+    }
+
+    private func play(_ action: PetAction) {
         guard placed else { return }
         stopJoystick(returnToIdle: false)
         if action.speed > 0 {
@@ -739,15 +813,51 @@ struct DirectionJoystick: View {
 
 struct DemoView: View {
     @StateObject private var pet = PetScene()
+    @StateObject private var voice = PetVoiceController()
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("arpet.petName") private var petName = "豆豆"
+    @AppStorage("arpet.speechLocale") private var speechLocale = "zh-CN"
     @State private var showCredits = false
+    @State private var showPetSettings = false
+    @State private var editedName = ""
+    @State private var editedLocale = "zh-CN"
     var body: some View {
         ZStack {
             ARCameraView(pet: pet).ignoresSafeArea()
             VStack(spacing: 12) {
                 HStack {
-                    Text("AR Pet Demo")
-                        .font(.headline.weight(.semibold))
-                    Spacer()
+                    Button {
+                        voice.stop()
+                        editedName = petName
+                        editedLocale = speechLocale
+                        showPetSettings = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(petName).font(.headline.weight(.semibold)).lineLimit(1)
+                            Image(systemName: "pencil").font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                    }
+                    .accessibilityLabel("设置宠物名字和语音语言")
+                    Spacer(minLength: 4)
+                    Button {
+                        if voice.active || voice.starting { voice.stop() }
+                        else {
+                            pet.configurePetName(petName)
+                            voice.start(name: petName, locale: Locale(identifier: speechLocale)) { intent in
+                                pet.dispatch(intent)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: voice.active || voice.starting ? "mic.fill" : "mic.slash")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(voice.active ? .green : .white)
+                            .frame(width: 40, height: 40)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .disabled(!pet.placed)
+                    .opacity(pet.placed ? 1 : 0.45)
+                    .accessibilityLabel(voice.active || voice.starting ? "停止语音监听" : "开启本地语音指令")
                     Button { showCredits = true } label: {
                         Image(systemName: "info.circle")
                             .font(.system(size: 17, weight: .semibold))
@@ -770,12 +880,21 @@ struct DemoView: View {
                     .padding(12)
                     .background(.ultraThinMaterial, in: Capsule())
                     .padding(.horizontal)
+                if voice.active || voice.starting || voice.status != "语音未开启" {
+                    Text(voice.status)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(2)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.horizontal)
+                }
                 Spacer()
                 HStack {
                     Spacer(minLength: 0)
                     VStack(spacing: 9) {
                         ForEach([PetAction.jump, .paw, .lieDown, .roll, .scratchEar, .shakeOff, .playBow]) { action in
-                            Button { pet.play(action) } label: {
+                            Button { pet.dispatch(.perform(action)) } label: {
                                 VStack(spacing: 3) {
                                     Image(systemName: action.icon)
                                         .font(.system(size: 19, weight: .semibold))
@@ -797,11 +916,46 @@ struct DemoView: View {
                     .padding(.trailing, 12)
                 }
                 Spacer(minLength: 0)
-                DirectionJoystick(enabled: pet.placed, onMove: { pet.setJoystick($0) }, onEnd: { pet.stopJoystick() })
+                DirectionJoystick(enabled: pet.placed, onMove: { pet.dispatch(.joystick($0)) }, onEnd: { pet.dispatch(.joystickEnd) })
                 .frame(maxWidth: .infinity)
             }
             .padding(.top, 5)
             .padding(.bottom, 15)
+        }
+        .sheet(isPresented: $showPetSettings) {
+            NavigationStack {
+                Form {
+                    Section("宠物名字") {
+                        TextField("名字", text: $editedName)
+                            .textInputAutocapitalization(.never)
+                        if !LocalPetCommandParser.validName(editedName) {
+                            Text("请使用非空且不同于动作指令的名字（最多24字符）。")
+                                .font(.caption).foregroundStyle(.red)
+                        }
+                    }
+                    Section("语音指令语言") {
+                        Picker("语言", selection: $editedLocale) {
+                            Text("普通话（简体中文）").tag("zh-CN")
+                            Text("English (US)").tag("en-US")
+                        }
+                        Text("仅本地识别，开启麦克风后才会聆听。退出 AR 页面或锁屏时关闭。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .navigationTitle("我的宠物")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { showPetSettings = false } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("保存") {
+                            petName = editedName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            speechLocale = editedLocale
+                            pet.configurePetName(petName)
+                            showPetSettings = false
+                        }
+                        .disabled(!LocalPetCommandParser.validName(editedName))
+                    }
+                }
+            }
         }
         .sheet(isPresented: $showCredits) {
             NavigationStack {
@@ -818,6 +972,12 @@ struct DemoView: View {
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showCredits = false } } }
             }
         }
-        .onDisappear { pet.stopJoystick() }
+        .onAppear { pet.configurePetName(petName) }
+        .onChange(of: pet.placed) { placed in if !placed { voice.stop() } }
+        .onChange(of: showCredits) { showing in if showing { voice.stop() } }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { voice.stop(); pet.suspendInteraction() }
+        }
+        .onDisappear { voice.stop(); pet.suspendInteraction() }
     }
 }
