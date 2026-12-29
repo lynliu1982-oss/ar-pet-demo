@@ -2,8 +2,21 @@ name: iOS build check
 on:
   workflow_dispatch:
   push:
-    branches: [main, asset/200k-natural-motion, feature/local-voice-routing, feature/render-look-ab, feature/voice-reaction-corrections]
+    branches: [main, asset/200k-natural-motion, feature/local-voice-routing, feature/render-look-ab, feature/voice-reaction-corrections, feature/build-9-navigation]
 jobs:
+  navigation:
+    if: github.ref == 'refs/heads/feature/build-9-navigation'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run navigation tests
+        run: |
+          swiftc -O Sources/PetNavigation.swift Tests/PetNavigationTests.swift -o "$RUNNER_TEMP/arpet-navigation-tests"
+          "$RUNNER_TEMP/arpet-navigation-tests"
   build:
     runs-on: macos-26-intel
     steps:
