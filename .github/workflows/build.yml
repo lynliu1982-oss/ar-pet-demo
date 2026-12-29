@@ -35,6 +35,11 @@ jobs:
         run: |
           swiftc Sources/PetNavigation.swift Sources/PetFetchPolicy.swift Tests/PetFetchPolicyTests.swift -o "$RUNNER_TEMP/arpet-fetch-tests"
           "$RUNNER_TEMP/arpet-fetch-tests"
+      - name: Test touch policy
+        if: github.ref == 'refs/heads/feature/build-12-touch'
+        run: |
+          swiftc Sources/PetTouchPolicy.swift Tests/PetTouchPolicyTests.swift -o "$RUNNER_TEMP/arpet-touch-tests"
+          "$RUNNER_TEMP/arpet-touch-tests"
       - name: Install verified XcodeGen universal release
         run: |
           curl -fsSL --retry 2 --max-time 60 https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"

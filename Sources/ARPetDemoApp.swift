@@ -71,6 +71,12 @@ final class PetScene: NSObject, ObservableObject {
     private var fetchGeneration: UInt64 = 0
     private var toyBall: ModelEntity?
     private var carryTask: Task<Void, Never>?
+    @Published private(set) var handEnabled = false
+    @Published private(set) var handStatus = "手势互动 · 关"
+    private let handWorker = PetHandWorker()
+    private var handTask: Task<Void, Never>?
+    private var touchLatch = TouchLatch()
+
 
 
 
@@ -196,6 +202,7 @@ final class PetScene: NSObject, ObservableObject {
         posture = .sitting
         showRestLoop()
         scheduleInactivity()
+        startHandTrackingIfNeeded()
     }
 
     private func load(_ name: String) throws -> Entity {
@@ -817,6 +824,7 @@ final class PetScene: NSObject, ObservableObject {
 
     // Lifecycle stop (not a user command) used when the AR view is removed.
     func suspendInteraction() {
+        stopHandTracking()
         cancelFetch()
         companionSessionActive = false
         companionOwnsCommand = false
@@ -965,6 +973,7 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     func reset() {
+        stopHandTracking()
         cancelFetch()
         companionOwnsCommand = false
         companionActivity = ""
@@ -994,6 +1003,68 @@ final class PetScene: NSObject, ObservableObject {
 }
 
 extension PetScene {
+    func setHandEnabled(_ enabled: Bool) {
+        handEnabled = enabled
+        if enabled { startHandTrackingIfNeeded() }
+        else { stopHandTracking() }
+    }
+
+    private func stopHandTracking() {
+        handTask?.cancel()
+        handTask = nil
+        touchLatch = TouchLatch()
+        handStatus = handEnabled ? "手势互动 · 暂停" : "手势互动 · 关"
+    }
+
+    private func startHandTrackingIfNeeded() {
+        guard handEnabled, companionSessionActive, placed, handTask == nil else { return }
+        guard #available(iOS 26.0, *), hasNavigationDepth else {
+            handStatus = "需要 LiDAR 深度 · 可用动作按钮互动"
+            return
+        }
+        handStatus = "伸手靠近头或前爪"
+        handTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 130_000_000)
+                guard let self, !Task.isCancelled, self.placed, self.handEnabled, self.companionSessionActive else { return }
+                // A manual command, navigation, or fetch game has priority.
+                guard self.inactivityTask != nil, self.joystickTask == nil, !self.navigationTicket.active,
+                      !self.fetching, self.postureTask == nil,
+                      let frame = self.view.session.currentFrame,
+                      self.ownerLocation(at: CACurrentMediaTime()) != nil,
+                      let input = PetHandInput(frame) else {
+                    self.touchLatch.clearPending()
+                    continue
+                }
+                let sample = await self.handWorker.sample(input)
+                guard !Task.isCancelled, self.placed, self.handEnabled, self.companionSessionActive,
+                      self.inactivityTask != nil, self.joystickTask == nil, !self.navigationTicket.active,
+                      !self.fetching, self.postureTask == nil,
+                      CACurrentMediaTime() - input.timestamp < 0.45 else { continue }
+                let zone: PetTouchZone?
+                if let sample, let head = self.liveJoint("head") {
+                    let paws = [self.liveJoint("frontFoot_L"), self.liveJoint("frontFoot_R")].compactMap { $0 }
+                    zone = TouchPolicy.zone(sample: sample, head: head, paws: paws)
+                    if zone == nil { self.updateHandStatus("手已识别 · 请靠近狗狗") }
+                    else { self.updateHandStatus(zone == .head ? "靠近头部" : "靠近前爪") }
+                } else {
+                    zone = nil
+                    self.updateHandStatus("等待手部与可靠深度")
+                }
+                guard let triggered = self.touchLatch.observe(zone, at: CACurrentMediaTime()) else { continue }
+                let intent: PetIntent = triggered == .head ? .lookAtOwner : .perform(.paw)
+                guard PetCommandRouter.resolve(intent, profile: self.profile) != nil else { continue }
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                self.dispatch(intent)
+                self.updateHandStatus(triggered == .head ? "豆豆感受到你的抚摸" : "豆豆伸爪回应")
+            }
+        }
+    }
+
+    private func updateHandStatus(_ value: String) {
+        if handStatus != value { handStatus = value }
+    }
+    
     private func cancelFetch() {
         fetchGeneration &+= 1
         if fetching {
@@ -1201,11 +1272,13 @@ extension PetScene {
     func setCompanionSessionActive(_ active: Bool) {
         companionSessionActive = active
         if active {
+            startHandTrackingIfNeeded()
             if inactivityTask != nil { scheduleCompanion() }
             else if placed, selected == nil, joystickTask == nil, !navigationTicket.active {
                 scheduleInactivity()
             }
         } else {
+            stopHandTracking()
             cancelCompanionTimer()
             if companionOwnsCommand || fetching { stopCommand() }
         }
@@ -1539,6 +1612,7 @@ struct DemoView: View {
     @AppStorage("arpet.speechLocale") private var speechLocale = "zh-CN"
     @AppStorage("arpet.voiceAutoEnabled") private var voiceAutoEnabled = true
     @AppStorage("arpet.companionEnabled") private var companionMode = true
+    @AppStorage("arpet.handEnabled") private var handMode = false
     @State private var showCredits = false
     @State private var showPetSettings = false
     @State private var editedName = ""
@@ -1682,6 +1756,17 @@ struct DemoView: View {
                     .accessibilityHint("点击抛球，滑动改变方向和力度")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { pet.throwBall() }
+                    Button {
+                        handMode.toggle()
+                        pet.setHandEnabled(handMode)
+                    } label: {
+                        Label(pet.handStatus, systemImage: "hand.raised.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(handMode ? .green : .white)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .accessibilityLabel(handMode ? "关闭手势互动" : "开启手势互动")
                     VStack(alignment: .leading, spacing: 5) {
                         Label(voice.status, systemImage: voice.active ? "waveform" : "mic.slash")
                             .font(.caption2.weight(.semibold))
@@ -1827,7 +1912,7 @@ struct DemoView: View {
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showCredits = false } } }
             }
         }
-        .onAppear { pet.configurePetName(petName); pet.setCompanionEnabled(companionMode); pet.setCompanionSessionActive(scenePhase == .active); startVoiceIfNeeded() }
+        .onAppear { pet.configurePetName(petName); pet.setCompanionEnabled(companionMode); pet.setHandEnabled(handMode); pet.setCompanionSessionActive(scenePhase == .active); startVoiceIfNeeded() }
         .onChange(of: pet.placed) { placed in
             if placed { startVoiceIfNeeded() } else { voice.stop() }
         }
