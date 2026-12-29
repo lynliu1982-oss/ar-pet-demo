@@ -40,7 +40,7 @@ final class PetScene: NSObject, ObservableObject {
     private var barkEchoUntil: Double = 0
     private var hasSceneMesh = false
     private var hasNavigationDepth = false
-    @Published var navigationDebug = false {
+    @Published var navigationDebug = UserDefaults.standard.bool(forKey: "arpet.navDebug") {
         didSet { if !navigationDebug { navigationOverlay = nil } }
     }
     @Published private(set) var navigationOverlay: NavDebug?
@@ -64,7 +64,12 @@ final class PetScene: NSObject, ObservableObject {
     private var joystickTask: Task<Void, Never>?
     private var joystickInput = SIMD2<Float>(repeating: 0)
     private var started = false
-    @Published private(set) var companionEnabled = true
+    @Published private(set) var companionEnabled = UserDefaults.standard.object(forKey: "arpet.companionEnabled") as? Bool ?? true
+    @Published private(set) var navigationEnabled = UserDefaults.standard.object(forKey: "arpet.navigation") as? Bool ?? true
+    @Published private(set) var bankEnabled = UserDefaults.standard.object(forKey: "arpet.bank") as? Bool ?? true
+    private(set) var workload = PetWorkload()
+    private var bankPlaying = false
+    private var bankSerial: UInt64 = 0
     @Published private(set) var companionActivity = ""
     private var companionSessionActive = true
     private var companionTimer: Task<Void, Never>?
@@ -98,10 +103,8 @@ final class PetScene: NSObject, ObservableObject {
         prepareLookResources()
         hasSceneMesh = ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
         if hasSceneMesh {
-            config.sceneReconstruction = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
-                ? .meshWithClassification : .mesh
             hasNavigationDepth = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
-            if hasNavigationDepth { config.frameSemantics.insert(.sceneDepth) }
+            configureNavigation(config)
             view.environment.sceneUnderstanding.options.insert(.collision)
             view.environment.sceneUnderstanding.options.insert(.occlusion)
         }
@@ -165,7 +168,7 @@ final class PetScene: NSObject, ObservableObject {
         let point = tap.location(in: view)
         let hits = view.raycast(from: point, allowing: .existingPlaneGeometry, alignment: .horizontal)
         if placed && !canNavigate {
-            stopCommand(message: "自动寻路需要 LiDAR 与场景深度 · 请使用摇杆")
+            stopCommand(message: navigationHint)
             return
         }
         let hit = hits.first ?? (placed ? nil : view.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first)
@@ -231,6 +234,7 @@ final class PetScene: NSObject, ObservableObject {
             cacheOrder.removeAll { $0 == victim }
         }
         lookController.discardUnusedMaterials()
+        let loadStart = CACurrentMediaTime()
         let request = Task { @MainActor () throws -> Entity in
             if #available(iOS 18, *) {
                 return try await Entity(contentsOf: url)
@@ -244,6 +248,7 @@ final class PetScene: NSObject, ObservableObject {
         models[name] = entity
         _ = lookController.apply(to: entity, preset: lookPreset)
         cacheOrder.append(name)
+        workload.modelMS = (CACurrentMediaTime() - loadStart) * 1000
         return entity
     }
 
@@ -650,6 +655,7 @@ final class PetScene: NSObject, ObservableObject {
             status = "该宠物暂不支持这个动作"
             return
         }
+        if case .library = behavior, !bankEnabled { status = "动作库已关闭"; return }
         // Manual commands always win. Ignore neutral joystick updates and release events.
         if case .joystick(let input) = behavior, simd_length(input) < 0.12 {
             stopJoystick()
@@ -743,9 +749,10 @@ final class PetScene: NSObject, ObservableObject {
         if case .vocalize(let sound) = behavior, sound == .meow || sound == .chirp {
             return "未执行：该物种的声画资源尚未安装"
         }
+        if case .library = behavior, !bankEnabled { return "未执行：动作库已关闭" }
         if case .come = behavior, !canNavigate {
-            stopCommand(message: "自动寻路需要 LiDAR 与场景深度 · 请使用摇杆")
-            return "未执行：设备不支持自动寻路"
+            stopCommand(message: navigationHint)
+            return navigationHint
         }
         if case .come = behavior, view.session.currentFrame == nil { return "未执行：暂时无法定位主人" }
         dispatch(intent)
@@ -880,7 +887,12 @@ final class PetScene: NSObject, ObservableObject {
         commandTask?.cancel()
         stopBark()
         commandTask = Task { @MainActor [weak self] in
-            guard let self, await self.ensureStanding(), !Task.isCancelled else { return }
+            guard let self, self.bankEnabled, !Task.isCancelled else { return }
+            self.bankSerial &+= 1
+            let serial = self.bankSerial
+            self.bankPlaying = true
+            defer { if self.bankSerial == serial { self.bankPlaying = false } }
+            guard await self.ensureStanding(), !Task.isCancelled, self.bankEnabled else { return }
             do {
                 let entity = try await self.load("idle")
                 guard let rig = PetMotionBank.findRig(entity) else { throw PetMotionBank.MotionError.incompatible }
@@ -1048,6 +1060,7 @@ extension PetScene {
 
     // Enable reconstruction physics only while a ball can actually collide.
     private func setBallPhysics(_ enabled: Bool) {
+        workload.physics = enabled && hasSceneMesh
         if enabled && hasSceneMesh { view.environment.sceneUnderstanding.options.insert(.physics) }
         else { view.environment.sceneUnderstanding.options.remove(.physics) }
     }
@@ -1097,6 +1110,7 @@ extension PetScene {
 
     func setFetchEnabled(_ enabled: Bool) {
         fetchEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "arpet.fetchEnabled")
         if !enabled {
             if fetching { stopCommand() } else { cancelFetch() }
         }
@@ -1104,7 +1118,7 @@ extension PetScene {
 
     // Native physics against the actual LiDAR reconstruction.
     func throwBall(horizontal: CGFloat = 0, upward: CGFloat = 0) {
-        guard fetchEnabled else { return }
+        guard fetchEnabled, ballAvailable else { return }
         guard #available(iOS 26.0, *), placed, companionSessionActive, canNavigate,
               let frame = view.session.currentFrame, ownerLocation(at: CACurrentMediaTime()) != nil,
               let anchor, profile.species == .dog,
@@ -1146,6 +1160,7 @@ extension PetScene {
         body.angularDamping = 0.75
         let ballBody = body
         ball.physicsBody = ballBody
+        workload.throwsCount += 1
         setBallPhysics(true)
         anchor.addChild(ball)
         ball.setPosition(origin, relativeTo: nil)
@@ -1188,8 +1203,11 @@ extension PetScene {
             self.freezeBall(ball)
             let position = self.mover.position(relativeTo: nil)
             let ballPoint = NavPoint(landed.x, landed.z)
-            guard let stance = await self.mapper.fetchDestination(snapshot, from: NavPoint(position.x,position.z), ball: ballPoint),
-                  !Task.isCancelled, self.navigationTicket.accepts(id) else {
+            let started = CACurrentMediaTime()
+            let pickup = await self.mapper.fetchDestination(snapshot, from: NavPoint(position.x,position.z), ball: ballPoint)
+            guard !Task.isCancelled, self.navigationTicket.accepts(id) else { return }
+            self.workload.fetchMS = (CACurrentMediaTime() - started) * 1000
+            guard let stance = pickup else {
                 if !Task.isCancelled { self.status = "球的位置不可达 · 请换个方向抛球" }
                 return
             }
@@ -1245,8 +1263,8 @@ extension PetScene {
         let head = rig.pins["arpet-head"] ?? rig.pins.set(named: "arpet-head", skeletalJointName: headName)
         mouthModel = model
         readMouth = {
-            let p = jaw.position(relativeTo: nil)
-            let direction = p - head.position(relativeTo: nil)
+            guard let p = jaw.position(relativeTo: nil), let h = head.position(relativeTo: nil) else { return nil }
+            let direction = p - h
             return simd_length(direction) > 0.005 ? p + simd_normalize(direction) * 0.055 : p
         }
         return readMouth?()
@@ -1300,6 +1318,7 @@ extension PetScene {
     func setCompanionEnabled(_ enabled: Bool) {
         guard enabled != companionEnabled else { return }
         companionEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "arpet.companionEnabled")
         if enabled {
             if inactivityTask != nil { scheduleCompanion() }
         } else {
@@ -1345,6 +1364,7 @@ extension PetScene {
     }
 
     private func chooseCompanionBehavior() async {
+        let started = CACurrentMediaTime()
         guard let owner = ownerLocation(at: CACurrentMediaTime()) else {
             scheduleCompanion()
             return
@@ -1374,6 +1394,8 @@ extension PetScene {
         }
         guard !Task.isCancelled, companionEnabled, companionSessionActive, placed,
               inactivityTask != nil, joystickTask == nil, !navigationTicket.active else { return }
+        workload.decisions += 1
+        workload.decisionMS = (CACurrentMediaTime() - started) * 1000
         companionTimer = nil
         guard let intent, PetCommandRouter.resolve(intent, profile: profile) != nil else {
             scheduleCompanion()
@@ -1386,9 +1408,87 @@ extension PetScene {
     }
 }
 
+
+extension PetScene {
+    var cachedModels: Int { models.count }
+    var obstacleCells: Int { navigationOverlay?.review.grid.solid.count ?? 0 }
+    var hasNavigationHardware: Bool { NavPolicy.available(mesh: hasSceneMesh,depth: hasNavigationDepth) }
+    var ballAvailable: Bool {
+        if #available(iOS 26, *) { return canNavigate && bankEnabled }
+        return false
+    }
+    var ballRequirement: String {
+        if !navigationEnabled || !bankEnabled { return "已暂停，需要寻路和动作库" }
+        return "需要 iOS 26 和 LiDAR"
+    }
+    private var navigationHint: String {
+        navigationEnabled ? "自动寻路需要 LiDAR 与场景深度 · 请使用摇杆" : "自动寻路已关闭 · 请使用摇杆"
+    }
+
+    private func configureNavigation(_ config: ARWorldTrackingConfiguration) {
+        guard hasSceneMesh else { return }
+        config.sceneReconstruction = navigationEnabled && ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
+            ? .meshWithClassification : .mesh
+        if canNavigate { config.frameSemantics.insert(.sceneDepth) }
+        else { config.frameSemantics.remove(.sceneDepth) }
+    }
+
+    func setDebugEnabled(_ enabled: Bool) {
+        navigationDebug = enabled && navigationEnabled
+        UserDefaults.standard.set(navigationDebug, forKey: "arpet.navDebug")
+    }
+
+    func setNavigationEnabled(_ enabled: Bool) {
+        guard enabled != navigationEnabled else { return }
+        navigationEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "arpet.navigation")
+        if !enabled {
+            setDebugEnabled(false)
+            cancelCompanionTimer()
+            if navigationTicket.active || fetching {
+                stopCommand(message: "自动寻路已关闭")
+            } else {
+                cancelFetch()
+                cancelNavigation()
+                if inactivityTask != nil { scheduleCompanion() }
+            }
+            Task { [mapper] in await mapper.releaseMap() }
+            workload.scanMS = nil
+            workload.planMS = nil
+            workload.cells = 0
+            workload.plans = 0
+        }
+        // Preserve anchors, tracking and Build 8 mesh occlusion/manual collision.
+        if let config = view.session.configuration as? ARWorldTrackingConfiguration, hasSceneMesh {
+            configureNavigation(config)
+            view.session.run(config,options: [])
+        }
+    }
+
+    func setBankEnabled(_ enabled: Bool) {
+        guard enabled != bankEnabled else { return }
+        bankEnabled = enabled
+        UserDefaults.standard.set(enabled,forKey: "arpet.bank")
+        if !enabled {
+            if bankPlaying || fetching { stopCommand(message: "动作库已关闭") }
+            else { cancelFetch() }
+            PetMotionBank.clearCache()
+        }
+    }
+
+    func disableExtras() {
+        setCompanionEnabled(false)
+        setFetchEnabled(false)
+        setDebugEnabled(false)
+        setBankEnabled(false)
+        setNavigationEnabled(false)
+        trimModelCache()
+    }
+}
+
 private extension PetScene {
     var canNavigate: Bool {
-        NavPolicy.available(mesh: hasSceneMesh, depth: hasNavigationDepth)
+        navigationEnabled && hasNavigationHardware
     }
 
     func cancelNavigation() {
@@ -1400,7 +1500,7 @@ private extension PetScene {
 
     func requestNavigation(_ destination: NavGoal) {
         guard canNavigate else {
-            stopCommand(message: "自动寻路需要 LiDAR 与场景深度 · 请使用摇杆")
+            stopCommand(message: navigationHint)
             return
         }
         stopJoystick(returnToIdle: false)
@@ -1508,8 +1608,11 @@ private extension PetScene {
                     gait = NavStride()
                     if walking { playback?.speed = 0 }
                     status = "正在规划路径…"
+                    let planStart = CACurrentMediaTime()
                     let result = await mapper.plan(update.grid,from: dog,to: goal)
                     guard !Task.isCancelled, navigationTicket.accepts(id), placed else { return nil }
+                    workload.planMS = (CACurrentMediaTime() - planStart) * 1000
+                    workload.plans += 1
                     guard let result else {
                         status = update.grid.free.contains(NavCell(dog))
                             ? "目标不可达 · 请补扫路线或换个位置"
@@ -1531,8 +1634,11 @@ private extension PetScene {
                 let remaining = path, target = goal, debug = navigationDebug
                 nextScan = now + 0.15
                 pending = Task { @MainActor [weak self, mapper] in
+                    let scanStart = CACurrentMediaTime()
                     let result = await mapper.review(frame,from: dog,via: remaining,to: target,debug: debug)
                     guard let self, !Task.isCancelled, self.navigationTicket.accepts(id) else { return }
+                    self.workload.scanMS = (CACurrentMediaTime() - scanStart) * 1000
+                    self.workload.cells = result?.grid.free.count ?? 0
                     self.scanResponse = .ready(result)
                 }
             }
@@ -1655,8 +1761,7 @@ struct DemoView: View {
     @AppStorage("arpet.petName") private var petName = "豆豆"
     @AppStorage("arpet.speechLocale") private var speechLocale = "zh-CN"
     @AppStorage("arpet.voiceAutoEnabled") private var voiceAutoEnabled = true
-    @AppStorage("arpet.companionEnabled") private var companionMode = true
-    @AppStorage("arpet.fetchEnabled") private var ballMode = true
+    @State private var showPerformance = false
     @State private var showCredits = false
     @State private var showPetSettings = false
     @State private var editedName = ""
@@ -1728,19 +1833,18 @@ struct DemoView: View {
                 if pet.placed {
                     HStack(spacing: 8) {
                     Button {
-                        companionMode.toggle()
-                        pet.setCompanionEnabled(companionMode)
+                        pet.setCompanionEnabled(!pet.companionEnabled)
                     } label: {
-                        Label(pet.companionActivity.isEmpty ? (companionMode ? "自主陪伴 · 开" : "自主陪伴 · 关") : pet.companionActivity,
-                              systemImage: companionMode ? "heart.fill" : "heart")
+                        Label(pet.companionActivity.isEmpty ? (pet.companionEnabled ? "自主陪伴 · 开" : "自主陪伴 · 关") : pet.companionActivity,
+                              systemImage: pet.companionEnabled ? "heart.fill" : "heart")
                             .font(.caption.weight(.semibold))
                             .lineLimit(1).minimumScaleFactor(0.7)
-                            .foregroundStyle(companionMode ? .yellow : .white)
+                            .foregroundStyle(pet.companionEnabled ? .yellow : .white)
                             .padding(.horizontal, 12).padding(.vertical, 8)
                             .background(.ultraThinMaterial, in: Capsule())
                     }
-                    .accessibilityLabel(companionMode ? "关闭自主陪伴" : "开启自主陪伴")
-                    if ballMode {
+                    .accessibilityLabel(pet.companionEnabled ? "关闭自主陪伴" : "开启自主陪伴")
+                    if pet.fetchEnabled && pet.ballAvailable {
                     HStack(spacing: 8) {
                         Text(pet.fetching ? "捡球中…" : "滑动抛球")
                             .font(.caption.weight(.semibold))
@@ -1783,6 +1887,7 @@ struct DemoView: View {
                     Spacer(minLength: 0)
                     ScrollView(showsIndicators: false) {
                     VStack(spacing: 9) {
+                    if pet.bankEnabled {
                         Menu {
                             Section("完整犬科动作库 · 20 个原始动作") {
                                 ForEach(PetLibraryAction.allCases) { action in
@@ -1799,6 +1904,7 @@ struct DemoView: View {
                             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
                         }
                         .disabled(!pet.placed)
+                    }
                         ForEach([PetAction.jump, .paw, .lieDown, .roll, .scratchEar, .shakeOff, .playBow]) { action in
                             Button { pet.dispatch(.perform(action)) } label: {
                                 VStack(spacing: 3) {
@@ -1870,6 +1976,14 @@ struct DemoView: View {
                             .background(.ultraThinMaterial, in: Circle())
                     }
                     .accessibilityLabel("素材鸣谢")
+                Button { showPerformance = true } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(width: 40, height: 40)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .accessibilityLabel("功能与性能设置")
+                .layoutPriority(2)
                     Button(action: pet.reset) {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 17, weight: .semibold))
@@ -1885,6 +1999,11 @@ struct DemoView: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
+        .sheet(isPresented: $showPerformance) {
+            PetPerformanceView(pet: pet)
+                .presentationDetents([.height(580), .large])
+                .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $showPetSettings) {
             NavigationStack {
                 Form {
@@ -1895,21 +2014,6 @@ struct DemoView: View {
                             Text("请使用非空且不同于动作指令的名字（最多24字符）。")
                                 .font(.caption).foregroundStyle(.red)
                         }
-                    }
-                    Section("互动功能") {
-                        Toggle("自主陪伴", isOn: Binding(get: { companionMode }, set: {
-                            companionMode = $0
-                            pet.setCompanionEnabled($0)
-                        }))
-                        Toggle("扔球捡球", isOn: Binding(get: { ballMode }, set: {
-                            ballMode = $0
-                            pet.setFetchEnabled($0)
-                        }))
-                        Text("关闭扔球会结束捡球游戏，关闭陪伴会停止自主行为。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Section("开发者") {
-                        Toggle("显示寻路调试地图", isOn: $pet.navigationDebug)
                     }
                     Section("渲染对比") {
                         Picker("材质", selection: Binding(get: { pet.lookPreset }, set: { pet.setLookPreset($0) })) {
@@ -1973,7 +2077,7 @@ struct DemoView: View {
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showCredits = false } } }
             }
         }
-        .onAppear { pet.configurePetName(petName); pet.setCompanionEnabled(companionMode); pet.setFetchEnabled(ballMode); pet.setCompanionSessionActive(scenePhase == .active); startVoiceIfNeeded() }
+        .onAppear { pet.configurePetName(petName); pet.setCompanionSessionActive(scenePhase == .active); startVoiceIfNeeded() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             pet.trimModelCache()
         }

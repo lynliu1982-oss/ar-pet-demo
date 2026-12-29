@@ -49,6 +49,13 @@ actor NavMapper {
     private var recent = NavDepthHistory()
     private var lastTime = -Double.infinity
 
+    func releaseMap() {
+        tiles.removeAll()
+        recent = NavDepthHistory()
+        level = nil
+        lastTime = -Double.infinity
+    }
+
     func plan(_ grid: NavGrid, from start: NavPoint, to goal: NavGoal) -> [NavPoint]? {
         grid.route(from: start, to: goal)
     }
@@ -165,7 +172,7 @@ actor NavMapper {
         let indices = geometry.triangleIndices
         func point(_ i: Int) -> SIMD3<Float>? {
             let index = Int(indices[i])
-            guard index >= 0 && index < geometry.vertexCount else { return nil }
+            guard index >= 0 && index < vertices.count else { return nil }
             let p = vertices[index]
             let v = transform * SIMD4<Float>(p,1)
             guard abs(v.x) < 10000, abs(v.y) < 10000, abs(v.z) < 10000 else { return nil }

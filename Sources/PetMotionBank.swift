@@ -97,11 +97,15 @@ enum PetMotionBank {
         let duration: Double
     }
     @MainActor private static var cache: [Cached] = []
-    @MainActor static func clearCache() { cache.removeAll() }
+    @MainActor static var cachedCount: Int { cache.count }
+    @MainActor private(set) static var lastMS: Double?
+    @MainActor static func clearCache() { cache.removeAll(); lastMS = nil }
 
     @MainActor
     static func animation(_ action: PetLibraryAction, on model: ModelEntity) async throws -> (AnimationResource, Double) {
         try Task.checkCancellation()
+        let start = ProcessInfo.processInfo.systemUptime
+        defer { if !Task.isCancelled { lastMS = (ProcessInfo.processInfo.systemUptime - start) * 1000 } }
         let names = model.jointNames
         if let match = cache.first(where: { $0.id == action.rawValue && $0.names == names }) {
             return (match.resource,match.duration)
