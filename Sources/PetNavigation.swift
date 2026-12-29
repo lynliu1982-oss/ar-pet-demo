@@ -20,7 +20,7 @@ enum NavPolicy {
 // Only the current command may consume a planner response.
 struct NavTicket {
     private var generation: UInt64 = 0
-    private var active = false
+    private(set) var active = false
     mutating func begin() -> UInt64 {
         generation &+= 1
         active = true

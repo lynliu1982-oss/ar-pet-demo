@@ -38,6 +38,15 @@ final class PetScene: NSObject, ObservableObject {
     private var fallbackAudio: AVAudioPlayer?
     private var barkEchoUntil: Double = 0
     private var hasSceneMesh = false
+    private var hasNavigationDepth = false
+    @Published var navigationDebug = false {
+        didSet { if !navigationDebug { navigationOverlay = nil } }
+    }
+    @Published private(set) var navigationOverlay: NavDebug?
+    private var navigationTicket = NavTicket()
+    private enum ScanResponse { case ready(NavReview?) }
+    private var scanResponse: ScanResponse?
+    private let mapper = NavMapper()
     private var currentModel: Entity?
     private var models: [String: Entity] = [:]
     private var cacheOrder: [String] = []
@@ -71,7 +80,10 @@ final class PetScene: NSObject, ObservableObject {
         prepareLookResources()
         hasSceneMesh = ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
         if hasSceneMesh {
-            config.sceneReconstruction = .mesh
+            config.sceneReconstruction = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
+                ? .meshWithClassification : .mesh
+            hasNavigationDepth = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+            if hasNavigationDepth { config.frameSemantics.insert(.sceneDepth) }
             view.environment.sceneUnderstanding.options.insert(.collision)
             view.environment.sceneUnderstanding.options.insert(.occlusion)
         }
@@ -133,19 +145,24 @@ final class PetScene: NSObject, ObservableObject {
     @objc private func place(_ tap: UITapGestureRecognizer) {
         let point = tap.location(in: view)
         let hits = view.raycast(from: point, allowing: .existingPlaneGeometry, alignment: .horizontal)
-        let hit = hits.first ?? view.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first
+        if placed && !canNavigate {
+            stopCommand(message: "自动寻路需要 LiDAR 与场景深度 · 请使用摇杆")
+            return
+        }
+        let hit = hits.first ?? (placed ? nil : view.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first)
         guard let hit else {
-            status = "尚未找到地面，请继续缓慢移动手机"
+            if placed { stopCommand(message: "请先扫描地面，再点击已扫描的位置") }
+            else { status = "尚未找到地面，请继续缓慢移动手机" }
+            return
+        }
+        if let plane = hit.anchor as? ARPlaneAnchor,
+           plane.classification == .table || plane.classification == .seat || plane.classification == .ceiling {
+            if placed { stopCommand(message: "请点击与狗狗同一高度的地面") }
+            else { status = "请在地面放置狗狗" }
             return
         }
         let world = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
         if placed {
-            // A floor tap after placement directs the dog, not the phone.
-            let current = mover.position(relativeTo: nil)
-            var offset = world - current
-            offset.y = 0
-            let distance = simd_length(offset)
-            guard distance > 0.15 else { return }
             dispatch(.moveTo(world))
             return
         }
@@ -261,12 +278,13 @@ final class PetScene: NSObject, ObservableObject {
         await task.value
     }
 
-    private func scheduleInactivity() {
+    private func scheduleInactivity(since arrival: TimeInterval? = nil) {
         cancelInactivity()
         guard placed, joystickTask == nil else { return }
-        let start = CACurrentMediaTime()
+        let start = arrival ?? CACurrentMediaTime()
         inactivityTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            let untilSit = max(0, 3 - (CACurrentMediaTime() - start))
+            try? await Task.sleep(nanoseconds: UInt64(untilSit * 1_000_000_000))
             guard let self, !Task.isCancelled, self.placed, self.joystickTask == nil else { return }
             if let pending = self.postureTask { await pending.value }
             guard !Task.isCancelled else { return }
@@ -289,10 +307,10 @@ final class PetScene: NSObject, ObservableObject {
         return !Task.isCancelled && placed && posture == .standing
     }
 
-    private func playIdle() {
+    private func playIdle(since arrival: TimeInterval? = nil) {
         posture = .standing
         showRestLoop()
-        if joystickTask == nil { scheduleInactivity() }
+        if joystickTask == nil { scheduleInactivity(since: arrival) }
     }
 
     @discardableResult
@@ -390,7 +408,7 @@ final class PetScene: NSObject, ObservableObject {
         return true
     }
 
-    private func walkOrRun(_ action: PetAction, angle: Float, distance: Float, lookOnArrival: Bool = false) {
+    private func walkOrRun(_ action: PetAction, angle: Float, distance: Float) {
         guard placed, action.speed > 0 else { return }
         stopJoystick(returnToIdle: false)
         cancelInactivity()
@@ -398,11 +416,11 @@ final class PetScene: NSObject, ObservableObject {
         commandTask?.cancel()
         commandTask = Task { @MainActor [weak self] in
             guard let self, await self.ensureStanding(), !Task.isCancelled else { return }
-            self.performWalkOrRun(action, angle: angle, distance: distance, lookOnArrival: lookOnArrival)
+            self.performWalkOrRun(action, angle: angle, distance: distance)
         }
     }
 
-    private func performWalkOrRun(_ action: PetAction, angle: Float, distance: Float, lookOnArrival: Bool = false) {
+    private func performWalkOrRun(_ action: PetAction, angle: Float, distance: Float) {
         guard placed else { return }
         stopBark()
         mover.stopAllAnimations(recursive: false)
@@ -457,20 +475,7 @@ final class PetScene: NSObject, ObservableObject {
                 last = now
             }
             guard let self, !Task.isCancelled else { return }
-            if lookOnArrival {
-                if let camera = self.view.session.currentFrame?.camera.transform {
-                    let current = self.mover.position(relativeTo: nil)
-                    let distance = simd_length(SIMD2<Float>(camera.columns.3.x - current.x, camera.columns.3.z - current.z))
-                    if distance <= 1.0 {
-                        await self.lookAtOwnerOnce(ensureStand: false)
-                        return
-                    }
-                }
-                self.playIdle()
-                self.status = "附近有障碍或距离较远 · 狗狗停下了"
-            } else {
-                self.playIdle()
-            }
+            self.playIdle()
         }
     }
 
@@ -483,6 +488,7 @@ final class PetScene: NSObject, ObservableObject {
             stopJoystick()
             return
         }
+        cancelNavigation()
         joystickInput = magnitude > 1 ? input / magnitude : input
         guard joystickTask == nil else { return }
         cancelInactivity()
@@ -589,6 +595,10 @@ final class PetScene: NSObject, ObservableObject {
             return
         }
         switch behavior {
+        case .joystick, .joystickEnd: break // Ignore the dead zone and delayed release events.
+        default: cancelNavigation()
+        }
+        switch behavior {
         case .play(let action): play(action)
         case .library(let action): playLibraryAction(action)
         case .joystick(let input): setJoystick(input)
@@ -598,33 +608,24 @@ final class PetScene: NSObject, ObservableObject {
         case .stand: requestStand()
         case .lookAtOwner: requestLookAtOwner()
         case .come:
-            guard let camera = view.session.currentFrame?.camera.transform else {
-                status = "暂时无法定位你的位置"
+            guard let camera = view.session.currentFrame?.camera.transform.columns.3 else {
+                stopCommand(message: "暂时无法定位你的位置")
                 return
             }
-            let target = SIMD3<Float>(camera.columns.3.x, camera.columns.3.y, camera.columns.3.z)
-            requestMove(to: target, stoppingDistance: 0.65, travelLimit: 5.0, lookOnArrival: true)
+            requestNavigation(.owner(NavPoint(camera.x,camera.z)))
         case .moveTo(let target):
-            requestMove(to: target, stoppingDistance: 0.15, travelLimit: 3.0)
+            guard abs(target.y - mover.position(relativeTo: nil).y) <= NavPolicy.floorTolerance else {
+                stopCommand(message: "仅支持同一层已扫描地面")
+                return
+            }
+            requestNavigation(.point(NavPoint(target.x,target.z)))
         case .vocalize(let sound):
             respondToOwner(sound)
         }
     }
 
-    private func requestMove(to target: SIMD3<Float>, stoppingDistance: Float, travelLimit: Float, lookOnArrival: Bool = false) {
-        let current = mover.position(relativeTo: nil)
-        var offset = target - current
-        offset.y = 0
-        let distance = simd_length(offset)
-        if distance <= stoppingDistance {
-            if lookOnArrival { requestLookAtOwner() }
-            else { stopCommand(); status = "\(profile.name) 已经在你身边" }
-            return
-        }
-        walkOrRun(.walk, angle: atan2(offset.x, offset.z), distance: min(distance - stoppingDistance, travelLimit), lookOnArrival: lookOnArrival)
-    }
-
-    private func stopCommand() {
+    private func stopCommand(message: String? = nil) {
+        cancelNavigation()
         stopJoystick(returnToIdle: false)
         cancelInactivity()
         finishTask?.cancel()
@@ -637,6 +638,7 @@ final class PetScene: NSObject, ObservableObject {
             guard !Task.isCancelled, self.placed else { return }
             self.showRestLoop()
             self.scheduleInactivity()
+            if let message { self.status = message }
         }
     }
 
@@ -729,18 +731,21 @@ final class PetScene: NSObject, ObservableObject {
         }
     }
 
-    private func lookAtOwnerOnce(ensureStand: Bool) async {
+    private func lookAtOwnerOnce(ensureStand: Bool, arrival: TimeInterval? = nil) async {
         cancelInactivity()
         if ensureStand {
             guard await ensureStanding(), !Task.isCancelled else { return }
         }
-        guard await faceOwner(), !Task.isCancelled else { return }
+        guard await faceOwner(), !Task.isCancelled else {
+            if !Task.isCancelled && placed { playIdle(since: arrival) }
+            return
+        }
         // End the original gait before the standing-aligned silent head lift.
         guard show("lookUp", loop: false) else { playIdle(); return }
         status = "\(profile.name) 正在看你"
         try? await Task.sleep(nanoseconds: 2_340_000_000)
         guard !Task.isCancelled else { return }
-        playIdle()
+        playIdle(since: arrival)
     }
 
     private func respondToOwner(_ sound: PetVocalization) {
@@ -775,6 +780,9 @@ final class PetScene: NSObject, ObservableObject {
 
     // Lifecycle stop (not a user command) used when the AR view is removed.
     func suspendInteraction() {
+        let wasNavigating = navigationTicket.active
+        cancelNavigation()
+        if wasNavigating && placed && postureTask == nil { showRestLoop() }
         stopJoystick(returnToIdle: false)
         finishTask?.cancel()
         commandTask?.cancel()
@@ -914,6 +922,7 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     func reset() {
+        cancelNavigation()
         cancelInactivity()
         commandTask?.cancel()
         postureSerial += 1
@@ -933,6 +942,205 @@ final class PetScene: NSObject, ObservableObject {
         placed = false
         selected = nil
         status = "轻点地面重新放置狗狗"
+    }
+}
+
+private extension PetScene {
+    var canNavigate: Bool {
+        NavPolicy.available(mesh: hasSceneMesh, depth: hasNavigationDepth)
+    }
+
+    func cancelNavigation() {
+        if navigationTicket.active { commandTask?.cancel() }
+        navigationTicket.cancel()
+        scanResponse = nil
+        if navigationOverlay != nil { navigationOverlay = nil }
+    }
+
+    func requestNavigation(_ destination: NavGoal) {
+        guard canNavigate else {
+            stopCommand(message: "自动寻路需要 LiDAR 与场景深度 · 请使用摇杆")
+            return
+        }
+        stopJoystick(returnToIdle: false)
+        commandTask?.cancel()
+        finishTask?.cancel()
+        cancelInactivity()
+        stopBark()
+        mover.stopAllAnimations(recursive: false)
+        let id = navigationTicket.begin()
+        commandTask = Task { @MainActor [weak self] in
+            guard let self, self.navigationTicket.accepts(id) else { return }
+            defer {
+                if self.navigationTicket.accepts(id) {
+                    self.navigationTicket.cancel()
+                    self.scanResponse = nil
+                }
+            }
+            guard await self.ensureStanding(), !Task.isCancelled, self.navigationTicket.accepts(id) else { return }
+            self.showRestLoop()
+            self.status = "正在检查已扫描地面…"
+            let arrival = await self.follow(destination, id: id)
+            guard !Task.isCancelled, self.navigationTicket.accepts(id), self.placed else { return }
+            if let arrival, destination.isOwner {
+                self.selected = nil
+                await self.lookAtOwnerOnce(ensureStand: false, arrival: arrival)
+            } else {
+                let message = self.status
+                self.playIdle(since: arrival)
+                if arrival == nil { self.status = message }
+            }
+        }
+    }
+
+    // Keep the camera frame reference confined to synchronous helpers.
+    func ownerLocation(at now: TimeInterval) -> NavPoint? {
+        guard let frame = view.session.currentFrame, case .normal = frame.camera.trackingState,
+              now - frame.timestamp < 0.35, anchor?.isAnchored == true else { return nil }
+        let p = frame.camera.transform.columns.3
+        return NavPoint(p.x,p.z)
+    }
+
+    func navigationSnapshot(_ ground: Float) -> NavSnapshot? {
+        guard let frame = view.session.currentFrame else { return nil }
+        return NavSnapshot(frame,ground: ground)
+    }
+
+    func publishNavigation(_ review: NavReview, dog: NavPoint, goal: NavGoal,
+                           path: [NavPoint], reason: String) {
+        if navigationDebug {
+            navigationOverlay = NavDebug(review: review,dog: dog,goal: goal,path: path,reason: reason)
+        }
+    }
+
+    // One outstanding review at a time. Only the worker sees AR geometry or
+    // performs a search. We stop translating while a replacement route is pending.
+    func follow(_ destination: NavGoal, id: UInt64) async -> TimeInterval? {
+        let ground = mover.position(relativeTo: nil).y
+        var goal = destination
+        var path = [NavPoint]()
+        var review: NavReview?
+        var pending: Task<Void,Never>?
+        defer { pending?.cancel() }
+        var gait = NavStride()
+        var walking = false
+        var reason = goal.isOwner ? "语音召回" : "地面点击"
+        var last = CACurrentMediaTime()
+        var nextScan = last
+        var lastProgress = last
+        var replans = [TimeInterval]()
+        let scanHint = "地面或深度数据不足 · 请慢慢扫描路线"
+        while !Task.isCancelled && navigationTicket.accepts(id) && placed {
+            let now = CACurrentMediaTime()
+            let dt = Float(min(0.05,max(0,now - last)))
+            last = now
+            guard let owner = ownerLocation(at: now) else {
+                status = "定位不稳定 · 已停止寻路"
+                return nil
+            }
+            let position = mover.position(relativeTo: nil)
+            let dog = NavPoint(position.x,position.z)
+            guard abs(position.y - ground) <= NavPolicy.floorTolerance else {
+                status = "地面高度发生变化 · 请重新扫描"
+                return nil
+            }
+            if case .ready(let update) = scanResponse {
+                scanResponse = nil
+                pending = nil
+                guard let update, now - update.time <= 0.5 else { status = scanHint; return nil }
+                review = update
+                let ownerMoved = goal.isOwner && (navDistance(owner,goal.position) > 0.24 ||
+                    !update.grid.canGreet(path.last ?? dog,owner))
+                if goal.isOwner && (ownerMoved || path.isEmpty) { goal = .owner(owner) }
+                if path.isEmpty || !update.valid || ownerMoved {
+                    if !path.isEmpty {
+                        reason = ownerMoved ? "主人位置变化" : "新障碍或地面缺失"
+                        replans.removeAll { now - $0 > 3 }
+                        replans.append(now)
+                        if replans.count > 6 {
+                            status = "路线持续变化 · 请重新扫描后再试"
+                            publishNavigation(update,dog: dog,goal: goal,path: [],reason: status)
+                            return nil
+                        }
+                    }
+                    gait = NavStride()
+                    if walking { playback?.speed = 0 }
+                    status = "正在规划路径…"
+                    let result = await mapper.plan(update.grid,from: dog,to: goal)
+                    guard !Task.isCancelled, navigationTicket.accepts(id), placed else { return nil }
+                    guard let result else {
+                        status = update.grid.free.contains(NavCell(dog))
+                            ? "目标不可达 · 请补扫路线或换个位置"
+                            : "狗狗周围空间不足或未扫全 · 请扫描地面"
+                        publishNavigation(update,dog: dog,goal: goal,path: [],reason: reason + " · 不可达")
+                        return nil
+                    }
+                    path = Array(result.dropFirst())
+                    status = path.count > 1 ? "正在绕开障碍" : (goal.isOwner ? "正在向你走来" : "正在走向目标")
+                    last = CACurrentMediaTime()
+                    publishNavigation(update,dog: dog,goal: goal,path: path,reason: reason)
+                    // Re-read tracking, position, and map age after the suspension.
+                    continue
+                }
+                publishNavigation(update,dog: dog,goal: goal,path: path,reason: reason)
+            }
+            if pending == nil && now >= nextScan {
+                guard let frame = navigationSnapshot(ground) else { status = scanHint; return nil }
+                let remaining = path, target = goal, debug = navigationDebug
+                nextScan = now + 0.15
+                pending = Task { @MainActor [weak self, mapper] in
+                    let result = await mapper.review(frame,from: dog,via: remaining,to: target,debug: debug)
+                    guard let self, !Task.isCancelled, self.navigationTicket.accepts(id) else { return }
+                    self.scanResponse = .ready(result)
+                }
+            }
+            guard now - lastProgress < 3.5 else {
+                status = "前方无法继续 · 已停止寻路"
+                return nil
+            }
+            if let map = review {
+                let age = now - map.time
+                guard age < 0.65 else { status = scanHint; return nil }
+                guard let point = path.first else { status = "未找到可用路径"; return nil }
+                let distance = navDistance(dog,point)
+                let ownerChanged = goal.isOwner && (navDistance(owner,goal.position) > 0.24 ||
+                    (path.count == 1 && distance < 0.15 && !map.grid.canGreet(point,owner)))
+                if age > 0.28 || ownerChanged {
+                    gait = NavStride()
+                    if walking { playback?.speed = 0 }
+                } else if distance < 0.0005 {
+                    if path.count == 1 {
+                        publishNavigation(map,dog: dog,goal: goal,path: [],reason: reason + " · 已到达")
+                        return now
+                    }
+                    path.removeFirst()
+                } else {
+                    if !walking {
+                        guard show("walk",loop: true,speed: 0.28) else { return nil }
+                        walking = true
+                        selected = .walk
+                        last = CACurrentMediaTime()
+                        continue
+                    }
+                    let delta = point - dog
+                    let steering = steerToward(atan2(delta.x,delta.y),dt: dt)
+                    let speed = PetAction.walk.speed
+                    let step = gait.step(remaining: distance,yawError: steering.error,delta: dt,cruise: speed)
+                    playback?.speed = max(steering.error >= 0.12 ? 0.28 : 0.08,gait.speed / speed)
+                    if step > 0 {
+                        let next = dog + delta * (step / distance)
+                        guard map.grid.clear(dog,next) else {
+                            status = "脚下通路已失效 · 狗狗停下了"
+                            return nil
+                        }
+                        mover.setPosition(SIMD3<Float>(next.x,position.y,next.y),relativeTo: nil)
+                        lastProgress = now
+                    }
+                }
+            }
+            try? await Task.sleep(nanoseconds: 16_666_667)
+        }
+        return nil
     }
 }
 
@@ -1024,6 +1232,9 @@ struct DemoView: View {
     var body: some View {
         ZStack {
             ARCameraView(pet: pet).ignoresSafeArea()
+                .overlay(alignment: .leading) {
+                    if pet.navigationDebug { NavDebugView(state: pet.navigationOverlay) }
+                }
             VStack(spacing: 12) {
                 HStack {
                     Button {
@@ -1195,6 +1406,9 @@ struct DemoView: View {
                             Text("请使用非空且不同于动作指令的名字（最多24字符）。")
                                 .font(.caption).foregroundStyle(.red)
                         }
+                    }
+                    Section("开发者") {
+                        Toggle("显示寻路调试地图", isOn: $pet.navigationDebug)
                     }
                     Section("渲染对比") {
                         Picker("材质", selection: Binding(get: { pet.lookPreset }, set: { pet.setLookPreset($0) })) {
