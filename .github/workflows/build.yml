@@ -2,12 +2,16 @@ name: iOS build check
 on:
   workflow_dispatch:
   push:
-    branches: [main, asset/200k-natural-motion]
+    branches: [main, asset/200k-natural-motion, feature/local-voice-routing]
 jobs:
   build:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
+      - name: Test shared command parser and species router
+        run: |
+          swiftc Sources/PetCommandModel.swift Tests/PetCommandModelTests.swift -o "$RUNNER_TEMP/arpet-command-tests"
+          "$RUNNER_TEMP/arpet-command-tests"
       - name: Install XcodeGen
         run: command -v xcodegen || brew install xcodegen
       - name: Extract bundled assets
