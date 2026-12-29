@@ -2,7 +2,7 @@ name: iOS build check
 on:
   workflow_dispatch:
   push:
-    branches: [main, asset/200k-natural-motion, feature/local-voice-routing, feature/render-look-ab]
+    branches: [main, asset/200k-natural-motion, feature/local-voice-routing, feature/render-look-ab, feature/voice-reaction-corrections]
 jobs:
   build:
     runs-on: macos-26-intel

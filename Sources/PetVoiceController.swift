@@ -223,6 +223,8 @@ final class PetVoiceController: ObservableObject {
     @Published private(set) var active = false
     @Published private(set) var starting = false
     @Published private(set) var transcript = ""
+    @Published private(set) var recognizedCommand = "等待识别"
+    @Published private(set) var routedCommand = "—"
     @Published private(set) var status = "语音未开启"
     private var capture: (any OnDeviceVoiceCapture)?
     private var startup: Task<Void, Never>?
@@ -234,15 +236,17 @@ final class PetVoiceController: ObservableObject {
     private var consumedThrough = -1.0
     private var legacyPrevious = ""
     private var isLegacy = false
-    private var output: ((PetIntent) -> Void)?
+    private var output: ((PetIntent) -> String)?
 
-    func start(name: String, locale: Locale, onIntent: @escaping (PetIntent) -> Void) {
+    func start(name: String, locale: Locale, onIntent: @escaping (PetIntent) -> String) {
         guard !active, !starting else { return }
         generation += 1
         let token = generation
         self.name = name
         self.output = onIntent
         transcript = ""
+        recognizedCommand = "等待识别"
+        routedCommand = "—"
         finals = []; volatile = nil; consumedThrough = -1; legacyPrevious = ""
         starting = true
         status = "准备本地语音模型…"
@@ -312,6 +316,8 @@ final class PetVoiceController: ObservableObject {
         let spoken = (ordered.map { $0.text } + [volatile?.text ?? ""]).joined(separator: " ")
         transcript = spoken
         let proposed = LocalPetCommandParser.parse(spoken, name: name)
+        recognizedCommand = proposed.map { "候选：\($0.commandTitle)" } ?? "解析中…"
+        routedCommand = "等待确认"
         // Give a name-only recognition longer to gather a following command.
         // Concrete commands therefore win over a leading name in one phrase.
         debounce?.cancel()
@@ -326,10 +332,13 @@ final class PetVoiceController: ObservableObject {
             self.volatile = nil
             guard let command = proposed else {
                 self.status = "正在聆听 · 未识别为指令"
+                self.recognizedCommand = "未匹配"
+                self.routedCommand = "未执行：不在当前词汇中或语义冲突"
                 return
             }
-            self.status = "已识别：\(spoken)"
-            self.output?(command)
+            self.status = "正在聆听 · 本地识别"
+            self.recognizedCommand = command.commandTitle
+            self.routedCommand = self.output?(command) ?? "未执行：麦克风已停止"
         }
     }
 
