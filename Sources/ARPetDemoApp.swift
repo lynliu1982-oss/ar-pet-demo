@@ -2,6 +2,8 @@ import SwiftUI
 import RealityKit
 import ARKit
 import UIKit
+import AVFoundation
+import QuartzCore
 import simd
 
 @main
@@ -15,7 +17,7 @@ struct ARPetDemoApp: App {
 }
 
 enum PetAction: String, CaseIterable, Identifiable {
-    case walk, run, jump, turnHead, paw
+    case walk, run, jump, turnHead, paw, bark
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -24,6 +26,7 @@ enum PetAction: String, CaseIterable, Identifiable {
         case .jump: return "跳"
         case .turnHead: return "转头"
         case .paw: return "握手"
+        case .bark: return "叫"
         }
     }
     var icon: String {
@@ -33,23 +36,30 @@ enum PetAction: String, CaseIterable, Identifiable {
         case .jump: return "arrow.up"
         case .turnHead: return "arrow.left.and.right"
         case .paw: return "pawprint.fill"
+        case .bark: return "speaker.wave.2.fill"
         }
     }
     var duration: Double {
         switch self {
-        case .walk, .run: return 2.0
+        case .walk: return 1.34
+        case .run: return 0.94
         case .jump: return 1.5
         case .turnHead: return 2.0
         case .paw: return 2.5
+        case .bark: return 1.15
         }
     }
-    var distance: Float {
+    // Measured from contact-phase toe motion in the original 24 fps rig.
+    // walk: ~0.94 m/s and run: ~4.2 m/s at native playback rate.
+    var playbackRate: Float { self == .run ? 0.45 : 1.0 }
+    var speed: Float {
         switch self {
-        case .walk: return 0.32
-        case .run: return 0.62
+        case .walk: return 0.94
+        case .run: return 4.2 * playbackRate
         default: return 0
         }
     }
+    var distance: Float { speed * Float(duration) }
 }
 
 @MainActor
@@ -60,6 +70,11 @@ final class PetScene: NSObject, ObservableObject {
     let view = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
     private var anchor: AnchorEntity?
     private let mover = Entity()
+    private let soundEmitter = Entity()
+    private var barkResource: AudioFileResource?
+    private var barkPlayback: AudioPlaybackController?
+    private var fallbackAudio: AVAudioPlayer?
+    private var hasSceneMesh = false
     private var currentModel: Entity?
     private var models: [String: Entity] = [:]
     private var playback: AnimationPlaybackController?
@@ -74,14 +89,21 @@ final class PetScene: NSObject, ObservableObject {
             return
         }
         let config = ARWorldTrackingConfiguration()
-        config.planeDetection = [.horizontal]
+        config.planeDetection = [.horizontal, .vertical]
         config.environmentTexturing = .automatic
+        hasSceneMesh = ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
+        if hasSceneMesh {
+            config.sceneReconstruction = .mesh
+            view.environment.sceneUnderstanding.options.insert(.collision)
+            view.environment.sceneUnderstanding.options.insert(.occlusion)
+        }
+        soundEmitter.position = SIMD3<Float>(0, 0.52, 0.43)
+        mover.addChild(soundEmitter)
         view.session.run(config)
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(place(_:))))
     }
 
     @objc private func place(_ tap: UITapGestureRecognizer) {
-        guard !placed else { return }
         let point = tap.location(in: view)
         let hits = view.raycast(from: point, allowing: .existingPlaneGeometry, alignment: .horizontal)
         let hit = hits.first ?? view.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first
@@ -89,7 +111,20 @@ final class PetScene: NSObject, ObservableObject {
             status = "尚未找到地面，请继续缓慢移动手机"
             return
         }
-        let newAnchor = AnchorEntity(world: hit.worldTransform)
+        let world = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
+        if placed {
+            // A floor tap after placement directs the dog, not the phone.
+            let current = mover.position(relativeTo: nil)
+            var offset = world - current
+            offset.y = 0
+            let distance = simd_length(offset)
+            guard distance > 0.15 else { return }
+            walkOrRun(.walk, angle: atan2(offset.x, offset.z), distance: min(distance, 3.0))
+            return
+        }
+        // A translation-only anchor keeps the dog's local Y vertical and
+        // local X/Z aligned with the AR world for ground locomotion.
+        let newAnchor = AnchorEntity(world: world)
         mover.transform = .identity
         if let camera = view.session.currentFrame?.camera.transform {
             let offset = SIMD3<Float>(camera.columns.3.x - hit.worldTransform.columns.3.x, 0,
@@ -123,7 +158,7 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     @discardableResult
-    private func show(_ name: String, loop: Bool) -> Bool {
+    private func show(_ name: String, loop: Bool, speed: Float = 1) -> Bool {
         do {
             let entity = try load(name)
             guard let animated = animatedChild(entity),
@@ -138,6 +173,7 @@ final class PetScene: NSObject, ObservableObject {
             playback = animated.playAnimation(loop ? animation.repeat() : animation,
                                                 transitionDuration: 0.10,
                                                 startsPaused: false)
+            playback?.speed = speed
             return true
         } catch {
             status = "模型加载失败：\(error.localizedDescription)"
@@ -148,23 +184,161 @@ final class PetScene: NSObject, ObservableObject {
     private func playIdle() {
         selected = nil
         if show("idle", loop: true) {
-            status = "狗狗已放置 · 选择一个动作"
+            status = "狗狗已放置 · 轻点地面让它走过去"
+        }
+    }
+
+    private func stopBark() {
+        barkPlayback?.stop()
+        barkPlayback = nil
+        fallbackAudio?.stop()
+        fallbackAudio = nil
+    }
+
+    private func playBark() {
+        stopBark()
+        guard let url = Bundle.main.url(forResource: "bark", withExtension: "m4a") else {
+            status = "未找到狗叫音频"
+            return
+        }
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try AVAudioSession.sharedInstance().setActive(true)
+            if barkResource == nil {
+                barkResource = try AudioFileResource.load(contentsOf: url, withName: "dog-bark",
+                                                          inputMode: .spatial, loadingStrategy: .preload, shouldLoop: false)
+            }
+            if let resource = barkResource {
+                barkPlayback = soundEmitter.playAudio(resource)
+            }
+        } catch {
+            // Ensure audio remains audible even if a device's spatial engine rejects the resource.
+            fallbackAudio = try? AVAudioPlayer(contentsOf: url)
+            fallbackAudio?.prepareToPlay()
+            fallbackAudio?.play()
+        }
+    }
+
+    private func heading(_ angle: Float) -> SIMD3<Float> {
+        SIMD3<Float>(sin(angle), 0, cos(angle))
+    }
+
+    // The sensing origin is the dog, not the camera. Six rays at two heights
+    // and three lateral offsets sample the virtual dog's forward body envelope.
+    private func pathClear(from worldPosition: SIMD3<Float>, angle: Float, distance: Float) -> Bool {
+        let forward = heading(angle)
+        let right = SIMD3<Float>(cos(angle), 0, -sin(angle))
+        let reach = distance + 0.30
+        if hasSceneMesh {
+            for height in [Float(0.22), 0.46] {
+                for lateral in [Float(-0.14), 0, 0.14] {
+                    let origin = worldPosition + right * lateral + SIMD3<Float>(0, height, 0)
+                    let hits = view.scene.raycast(origin: origin, direction: forward, length: reach,
+                                                  query: .nearest, mask: .sceneUnderstanding, relativeTo: nil)
+                    if !hits.isEmpty { return false }
+                }
+            }
+        }
+        // Vertical plane fallback on non-LiDAR devices, and for walls whose
+        // plane has been detected before the reconstructed mesh is ready.
+        let walls = view.session.currentFrame?.anchors.compactMap { $0 as? ARPlaneAnchor }.filter { $0.alignment == .vertical } ?? []
+        for wall in walls {
+            let inverse = simd_inverse(wall.transform)
+            let center = wall.center
+            let extent = wall.extent
+            guard extent.x > 0.20, extent.z > 0.20 else { continue }
+            for height in [Float(0.22), 0.46] {
+                let start = worldPosition + SIMD3<Float>(0, height, 0)
+                let a = inverse * SIMD4<Float>(start.x, start.y, start.z, 1)
+                let end = start + forward * reach
+                let b = inverse * SIMD4<Float>(end.x, end.y, end.z, 1)
+                // Let the dog move away from a wall even if it starts close.
+                if abs(a.y) < 0.22 && a.y * b.y > 0 && abs(b.y) > abs(a.y) { continue }
+                let count = max(1, Int(ceil(reach / 0.09)))
+                for step in 0...count {
+                    let fraction = Float(step) / Float(count)
+                    let p = a + (b - a) * fraction
+                    if abs(p.y) < 0.22 &&
+                        abs(p.x - center.x) < extent.x * 0.5 + 0.18 &&
+                        abs(p.z - center.z) < extent.z * 0.5 + 0.12 { return false }
+                }
+            }
+        }
+        return true
+    }
+
+    private func walkOrRun(_ action: PetAction, angle: Float, distance: Float) {
+        guard placed, action.speed > 0 else { return }
+        finishTask?.cancel()
+        stopBark()
+        mover.stopAllAnimations(recursive: false)
+        let current = mover.position(relativeTo: nil)
+        let alternatives: [Float] = [0, .pi / 4, -.pi / 4, .pi / 2, -.pi / 2, 3 * .pi / 4, -3 * .pi / 4, .pi]
+        var route: (Float, Float)?
+        for offset in alternatives {
+            let step = offset == 0 ? distance : min(distance, 0.85)
+            if pathClear(from: current, angle: angle + offset, distance: step) {
+                route = (angle + offset, step)
+                break
+            }
+        }
+        guard let (direction, travel) = route else {
+            playIdle()
+            status = "前方有墙或障碍 · 狗狗停下了"
+            return
+        }
+        mover.orientation = simd_quatf(angle: direction, axis: SIMD3<Float>(0, 1, 0))
+        guard show(action.rawValue, loop: true, speed: action.playbackRate) else { return }
+        selected = action
+        status = abs(direction - angle) > 0.01 ? "发现障碍 · 狗狗绕向空路" : "正在移动：\(action.title)"
+        let vector = heading(direction)
+        // Advance meters per second in the same clock as the gait.
+        // Rechecking a short segment during movement reacts to newly mapped walls.
+        finishTask = Task { @MainActor [weak self] in
+            var remaining = travel
+            var last = CACurrentMediaTime()
+            var checked = last
+            while remaining > 0.001 {
+                try? await Task.sleep(nanoseconds: 16_666_667)
+                guard !Task.isCancelled, let self else { return }
+                let now = CACurrentMediaTime()
+                if now - checked > 0.12 {
+                    let lookahead = min(remaining, 0.40)
+                    if !self.pathClear(from: self.mover.position(relativeTo: nil), angle: direction, distance: lookahead) {
+                        self.playIdle()
+                        self.status = "前方出现障碍 · 狗狗停下了"
+                        return
+                    }
+                    checked = now
+                }
+                let step = min(remaining, action.speed * Float(min(now - last, 0.05)))
+                self.mover.position += vector * step
+                remaining -= step
+                last = now
+            }
+            self?.playIdle()
         }
     }
 
     func play(_ action: PetAction) {
         guard placed else { return }
+        if action.speed > 0 {
+            let forward = mover.orientation.act(SIMD3<Float>(0, 0, 1))
+            walkOrRun(action, angle: atan2(forward.x, forward.z), distance: action.distance)
+            return
+        }
         finishTask?.cancel()
+        stopBark()
         mover.stopAllAnimations(recursive: false)
-        guard show(action.rawValue, loop: action == .walk || action == .run) else { return }
+        if action == .bark {
+            // Audio and the authored head/jaw clip start in the same action.
+            if !show("bark", loop: false) { _ = show("idle", loop: true) }
+            playBark()
+        } else {
+            guard show(action.rawValue, loop: false) else { return }
+        }
         selected = action
         status = "正在表演：\(action.title)"
-        if action.distance > 0 {
-            var target = mover.transform
-            // The golden retriever asset faces +Z in its own coordinate system.
-            target.translation += mover.orientation.act(SIMD3<Float>(0, 0, action.distance))
-            mover.move(to: target, relativeTo: mover.parent, duration: action.duration, timingFunction: .linear)
-        }
         finishTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(action.duration * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
@@ -174,6 +348,7 @@ final class PetScene: NSObject, ObservableObject {
 
     func reset() {
         finishTask?.cancel()
+        stopBark()
         playback?.stop()
         currentModel?.removeFromParent()
         mover.stopAllAnimations(recursive: false)
