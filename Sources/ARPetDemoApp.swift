@@ -68,6 +68,7 @@ final class PetScene: NSObject, ObservableObject {
     private var companionOwnsCommand = false
     private var previousChoice: CompanionChoice?
     @Published private(set) var fetching = false
+    @Published private(set) var fetchEnabled = UserDefaults.standard.object(forKey: "arpet.fetchEnabled") as? Bool ?? true
     private var fetchGeneration: UInt64 = 0
     private var toyBall: ModelEntity?
     private var carryTask: Task<Void, Never>?
@@ -103,7 +104,7 @@ final class PetScene: NSObject, ObservableObject {
             hasNavigationDepth = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
             if hasNavigationDepth { config.frameSemantics.insert(.sceneDepth) }
             view.environment.sceneUnderstanding.options.insert(.collision)
-            view.environment.sceneUnderstanding.options.insert(.physics)
+            if fetchEnabled { view.environment.sceneUnderstanding.options.insert(.physics) }
             view.environment.sceneUnderstanding.options.insert(.occlusion)
         }
         soundEmitter.position = SIMD3<Float>(0, 0.52, 0.43)
@@ -1078,8 +1079,19 @@ extension PetScene {
         toyBall = nil
     }
     
+    func setFetchEnabled(_ enabled: Bool) {
+        fetchEnabled = enabled
+        if !enabled {
+            if fetching { stopCommand() } else { cancelFetch() }
+            view.environment.sceneUnderstanding.options.remove(.physics)
+        } else if hasSceneMesh {
+            view.environment.sceneUnderstanding.options.insert(.physics)
+        }
+    }
+
     // Native physics against the actual LiDAR reconstruction.
     func throwBall(horizontal: CGFloat = 0, upward: CGFloat = 0) {
+        guard fetchEnabled else { return }
         guard #available(iOS 26.0, *), placed, companionSessionActive, canNavigate,
               let frame = view.session.currentFrame, ownerLocation(at: CACurrentMediaTime()) != nil,
               let anchor, profile.species == .dog,
@@ -1616,6 +1628,7 @@ struct DemoView: View {
     @AppStorage("arpet.speechLocale") private var speechLocale = "zh-CN"
     @AppStorage("arpet.voiceAutoEnabled") private var voiceAutoEnabled = true
     @AppStorage("arpet.companionEnabled") private var companionMode = true
+    @AppStorage("arpet.fetchEnabled") private var ballMode = true
     @AppStorage("arpet.handEnabled") private var handMode = false
     @State private var showCredits = false
     @State private var showPetSettings = false
@@ -1746,6 +1759,7 @@ struct DemoView: View {
                             .background(.ultraThinMaterial, in: Capsule())
                     }
                     .accessibilityLabel(companionMode ? "关闭自主陪伴" : "开启自主陪伴")
+                    if ballMode {
                     HStack(spacing: 8) {
                         Text(pet.fetching ? "捡球中…" : "滑动抛球")
                             .font(.caption.weight(.semibold))
@@ -1761,6 +1775,7 @@ struct DemoView: View {
                     .accessibilityHint("点击抛球，滑动改变方向和力度")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { pet.throwBall() }
+                    }
                     }
                     Button {
                         handMode.toggle()
@@ -1853,6 +1868,22 @@ struct DemoView: View {
                                 .font(.caption).foregroundStyle(.red)
                         }
                     }
+                    Section("互动功能") {
+                        Toggle("自主陪伴", isOn: Binding(get: { companionMode }, set: {
+                            companionMode = $0
+                            pet.setCompanionEnabled($0)
+                        }))
+                        Toggle("扔球捡球", isOn: Binding(get: { ballMode }, set: {
+                            ballMode = $0
+                            pet.setFetchEnabled($0)
+                        }))
+                        Toggle("摸头与握手", isOn: Binding(get: { handMode }, set: {
+                            handMode = $0
+                            pet.setHandEnabled($0)
+                        }))
+                        Text("独立开启或关闭互动功能。关闭扔球会停止场景物理模拟；关闭手势会停止相机图像的手部识别；关闭陪伴会停止自主行为。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Section("开发者") {
                         Toggle("显示寻路调试地图", isOn: $pet.navigationDebug)
                     }
@@ -1918,7 +1949,7 @@ struct DemoView: View {
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showCredits = false } } }
             }
         }
-        .onAppear { pet.configurePetName(petName); pet.setCompanionEnabled(companionMode); pet.setHandEnabled(handMode); pet.setCompanionSessionActive(scenePhase == .active); startVoiceIfNeeded() }
+        .onAppear { pet.configurePetName(petName); pet.setCompanionEnabled(companionMode); pet.setFetchEnabled(ballMode); pet.setHandEnabled(handMode); pet.setCompanionSessionActive(scenePhase == .active); startVoiceIfNeeded() }
         .onChange(of: pet.placed) { placed in
             if placed { startVoiceIfNeeded() } else { voice.stop() }
         }
