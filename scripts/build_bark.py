@@ -82,6 +82,13 @@ def main():
         tmp.replace(output)
         print("Verified closed mesh motion asset:",name)
     (ASSETS/"bark.m4a").write_bytes(base64.b64decode(AUDIO))
+    render_dir=ROOT/"RenderData"
+    look_manifest=json.loads((render_dir/"manifest.json").read_text())
+    for name,spec in look_manifest.items():
+        data=b"".join((render_dir/piece).read_bytes() for piece in spec["pieces"])
+        assert len(data)==spec["bytes"] and sha(data)==spec["sha256"], "Look texture revision mismatch"
+        (ASSETS/name).write_bytes(data)
+        print("Verified look texture:",name)
 
 if __name__=="__main__":
     main()

@@ -2,7 +2,7 @@ name: iOS build check
 on:
   workflow_dispatch:
   push:
-    branches: [main, asset/200k-natural-motion, feature/local-voice-routing]
+    branches: [main, asset/200k-natural-motion, feature/local-voice-routing, feature/render-look-ab]
 jobs:
   build:
     runs-on: macos-26-intel
@@ -12,8 +12,12 @@ jobs:
         run: |
           swiftc Sources/PetCommandModel.swift Tests/PetCommandModelTests.swift -o "$RUNNER_TEMP/arpet-command-tests"
           "$RUNNER_TEMP/arpet-command-tests"
-      - name: Install XcodeGen
-        run: command -v xcodegen || brew install xcodegen
+      - name: Install verified XcodeGen universal release
+        run: |
+          curl -fsSL --retry 2 --max-time 60 https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          echo "a2e905fb68446e9bb4008cdfe2e13e3f176d0cbcca828b71770f8e53fca91b73  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
+          echo "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin" >> "$GITHUB_PATH"
       - name: Extract bundled assets
         run: unzip -q Assets-part1.zip && unzip -q Assets-part2.zip
       - name: Generate project

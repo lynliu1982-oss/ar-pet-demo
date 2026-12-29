@@ -22,6 +22,13 @@ final class PetScene: NSObject, ObservableObject {
     @Published var selected: PetAction?
     @Published private(set) var profile = PetProfile.demoDog
     @Published var status = "缓慢移动手机扫描地面，再轻点地面放置狗狗"
+    @Published private(set) var lookPreset: PetLookPreset = .optimized
+    @Published private(set) var lookReady = false
+    @Published private(set) var lookStatus = "准备材质…"
+    @Published private(set) var lightingCompensation: Double = 0
+    @Published private(set) var groundingShadows = true
+    private let lookController = PetLookController()
+    private var lookTask: Task<Void, Never>?
     let view = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
     private var anchor: AnchorEntity?
     private let mover = Entity()
@@ -55,6 +62,12 @@ final class PetScene: NSObject, ObservableObject {
         let config = ARWorldTrackingConfiguration()
         config.planeDetection = [.horizontal, .vertical]
         config.environmentTexturing = .automatic
+        // ARView already performs automatic ambient light/color adaptation.
+        // Explicitly retain the native grounding shadow instead of layering an artificial dark plane.
+        config.isLightEstimationEnabled = true
+        view.renderOptions.remove(.disableGroundingShadows)
+        view.environment.lighting.intensityExponent = 0
+        prepareLookResources()
         hasSceneMesh = ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
         if hasSceneMesh {
             config.sceneReconstruction = .mesh
@@ -65,6 +78,55 @@ final class PetScene: NSObject, ObservableObject {
         mover.addChild(soundEmitter)
         view.session.run(config)
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(place(_:))))
+    }
+
+    private func prepareLookResources() {
+        guard !lookReady, lookTask == nil else { return }
+        lookTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.lookTask = nil }
+            do {
+                try await self.lookController.prepare()
+                self.lookReady = true
+                self.lookStatus = "材质可切换"
+                self.applyLookToAllLoadedModels()
+            } catch {
+                self.lookReady = false
+                self.lookPreset = .original
+                self.lookStatus = "优化材质加载失败，已保留原始材质"
+                self.applyLookToAllLoadedModels()
+            }
+        }
+    }
+
+    private func applyLookToAllLoadedModels() {
+        var count = 0
+        for entity in models.values {
+            count += lookController.apply(to: entity, preset: lookPreset)
+        }
+        if lookReady && lookPreset != .original && !models.isEmpty && count == 0 {
+            lookStatus = "未发现可修改的 PBR 材质"
+        } else if lookReady {
+            lookStatus = "材质：" + lookPreset.title
+        }
+    }
+
+    func setLookPreset(_ preset: PetLookPreset) {
+        lookPreset = preset
+        if !lookReady && preset != .original { prepareLookResources() }
+        applyLookToAllLoadedModels()
+    }
+
+    func setLightingCompensation(_ value: Double) {
+        lightingCompensation = min(0.5, max(-0.5, value))
+        // A small optional user compensation; zero is native automatic AR lighting.
+        view.environment.lighting.intensityExponent = Float(lightingCompensation)
+    }
+
+    func setGroundingShadows(_ enabled: Bool) {
+        groundingShadows = enabled
+        if enabled { view.renderOptions.remove(.disableGroundingShadows) }
+        else { view.renderOptions.insert(.disableGroundingShadows) }
     }
 
     @objc private func place(_ tap: UITapGestureRecognizer) {
@@ -116,6 +178,7 @@ final class PetScene: NSObject, ObservableObject {
         }
         let entity = try Entity.load(contentsOf: url)
         models[name] = entity
+        _ = lookController.apply(to: entity, preset: lookPreset)
         cacheOrder.append(name)
         while models.count > 4, let victim = cacheOrder.first(where: { $0 != name && models[$0] !== currentModel }) {
             models.removeValue(forKey: victim)
@@ -874,12 +937,47 @@ struct DemoView: View {
                     .accessibilityLabel("重新放置")
                 }
                 .padding(.horizontal, 18)
-                Text(pet.status)
-                    .font(.subheadline)
-                    .multilineTextAlignment(.center)
-                    .padding(12)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.horizontal)
+                HStack(spacing: 7) {
+                    Text(pet.status)
+                        .font(.subheadline)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                    if pet.placed {
+                        Button {
+                            pet.setLookPreset(pet.lookPreset == .original ? .optimized : .original)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "sparkles")
+                                Text(pet.lookPreset.title)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 7)
+                            .background(.white.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换原始与优化材质")
+                        Menu {
+                            ForEach(PetLookPreset.allCases) { preset in
+                                Button {
+                                    pet.setLookPreset(preset)
+                                } label: {
+                                    if pet.lookPreset == preset { Label(preset.title, systemImage: "checkmark") }
+                                    else { Text(preset.title) }
+                                }
+                            }
+                            Text(pet.lookStatus)
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.caption.weight(.semibold))
+                                .padding(7)
+                        }
+                        .accessibilityLabel("逐项比较毛发材质")
+                    }
+                }
+                .padding(10)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.horizontal)
                 if voice.active || voice.starting || voice.status != "语音未开启" {
                     Text(voice.status)
                         .font(.caption.weight(.medium))
@@ -932,6 +1030,27 @@ struct DemoView: View {
                             Text("请使用非空且不同于动作指令的名字（最多24字符）。")
                                 .font(.caption).foregroundStyle(.red)
                         }
+                    }
+                    Section("渲染对比") {
+                        Picker("材质", selection: Binding(get: { pet.lookPreset }, set: { pet.setLookPreset($0) })) {
+                            ForEach(PetLookPreset.allCases) { preset in
+                                Text(preset.title).tag(preset)
+                            }
+                        }
+                        HStack {
+                            Text("环境光补偿")
+                            Spacer()
+                            Text(String(format: "%+.2f EV", pet.lightingCompensation))
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: Binding(get: { pet.lightingCompensation }, set: { pet.setLightingCompensation($0) }), in: -0.5...0.5, step: 0.05)
+                        Toggle("接地阴影", isOn: Binding(get: { pet.groundingShadows }, set: { pet.setGroundingShadows($0) }))
+                        Button("恢复原生光照与阴影") {
+                            pet.setLightingCompensation(0)
+                            pet.setGroundingShadows(true)
+                        }
+                        Text("在相同角度和姿态切换原始、哑光、柔化法线或优化。保留原始网格和骨骼；色温由苹果 AR 自动匹配。")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     Section("语音指令语言") {
                         Picker("语言", selection: $editedLocale) {
