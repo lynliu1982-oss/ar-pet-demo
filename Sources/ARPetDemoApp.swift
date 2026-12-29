@@ -17,7 +17,7 @@ struct ARPetDemoApp: App {
 }
 
 enum PetAction: String, CaseIterable, Identifiable {
-    case walk, run, jump, turnHead, paw, bark
+    case walk, run, jump, turnHead, paw, bark, lieDown, roll, spin
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -27,6 +27,9 @@ enum PetAction: String, CaseIterable, Identifiable {
         case .turnHead: return "转头"
         case .paw: return "握手"
         case .bark: return "叫"
+        case .lieDown: return "趴下"
+        case .roll: return "卧倒"
+        case .spin: return "转圈"
         }
     }
     var icon: String {
@@ -37,6 +40,9 @@ enum PetAction: String, CaseIterable, Identifiable {
         case .turnHead: return "arrow.left.and.right"
         case .paw: return "pawprint.fill"
         case .bark: return "speaker.wave.2.fill"
+        case .lieDown: return "moon.zzz.fill"
+        case .roll: return "arrow.uturn.backward"
+        case .spin: return "arrow.clockwise"
         }
     }
     var duration: Double {
@@ -45,8 +51,11 @@ enum PetAction: String, CaseIterable, Identifiable {
         case .run: return 0.94
         case .jump: return 1.5
         case .turnHead: return 2.0
-        case .paw: return 2.5
+        case .paw: return 4.0
         case .bark: return 1.15
+        case .lieDown: return 2.5
+        case .roll: return 8.0
+        case .spin: return 3.5
         }
     }
     // Measured from contact-phase toe motion in the original 24 fps rig.
@@ -77,6 +86,13 @@ final class PetScene: NSObject, ObservableObject {
     private var hasSceneMesh = false
     private var currentModel: Entity?
     private var models: [String: Entity] = [:]
+    private var cacheOrder: [String] = []
+    private enum RestPosture { case standing, sitting, lying }
+    private var posture: RestPosture = .standing
+    private var inactivityTask: Task<Void, Never>?
+    private var postureTask: Task<Void, Never>?
+    private var postureSerial = 0
+    private var commandTask: Task<Void, Never>?
     private var playback: AnimationPlaybackController?
     private var finishTask: Task<Void, Never>?
     private var joystickTask: Task<Void, Never>?
@@ -138,16 +154,27 @@ final class PetScene: NSObject, ObservableObject {
         view.scene.addAnchor(newAnchor)
         anchor = newAnchor
         placed = true
-        playIdle()
+        posture = .sitting
+        showRestLoop()
+        scheduleInactivity()
     }
 
     private func load(_ name: String) throws -> Entity {
-        if let cached = models[name] { return cached }
+        if let cached = models[name] {
+            cacheOrder.removeAll { $0 == name }
+            cacheOrder.append(name)
+            return cached
+        }
         guard let url = Bundle.main.url(forResource: name, withExtension: "usdz") else {
             throw NSError(domain: "ARPetDemo", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到 \(name).usdz"])
         }
         let entity = try Entity.load(contentsOf: url)
         models[name] = entity
+        cacheOrder.append(name)
+        while models.count > 4, let victim = cacheOrder.first(where: { $0 != name && models[$0] !== currentModel }) {
+            models.removeValue(forKey: victim)
+            cacheOrder.removeAll { $0 == victim }
+        }
         return entity
     }
 
@@ -183,11 +210,91 @@ final class PetScene: NSObject, ObservableObject {
         }
     }
 
-    private func playIdle() {
+    private func cancelInactivity() {
+        inactivityTask?.cancel()
+        inactivityTask = nil
+    }
+
+    private func showRestLoop() {
         selected = nil
-        if show("idle", loop: true) {
-            status = "拖动摇杆控制狗狗 · 也可轻点地面"
+        switch posture {
+        case .standing:
+            if show("idle", loop: true) { status = "狗狗站着 · 拖动摇杆控制" }
+        case .sitting:
+            if show("sitIdle", loop: true) { status = "狗狗坐着 · 随时可以叫它起来" }
+        case .lying:
+            if show("lieIdle", loop: true) { status = "狗狗趴着休息 · 随时可以叫它起来" }
         }
+    }
+
+    // A transition is one-shot. Any later command waits until it finishes.
+    private func changePosture(_ clip: String, to destination: RestPosture) async {
+        if let pending = postureTask { await pending.value }
+        guard placed, !Task.isCancelled, posture != destination else { return }
+        postureSerial += 1
+        let serial = postureSerial
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.selected = nil
+            guard self.show(clip, loop: false) else {
+                if self.postureSerial == serial { self.postureTask = nil }
+                return
+            }
+            self.status = destination == .standing ? "狗狗正在起身" : (destination == .sitting ? "狗狗正在坐下" : "狗狗正在趴下")
+            try? await Task.sleep(nanoseconds: 1_250_000_000)
+            guard !Task.isCancelled, self.placed, self.postureSerial == serial else { return }
+            self.posture = destination
+            self.postureTask = nil
+            self.showRestLoop()
+        }
+        postureTask = task
+        await task.value
+    }
+
+    private func scheduleInactivity() {
+        cancelInactivity()
+        guard placed, joystickTask == nil else { return }
+        let start = CACurrentMediaTime()
+        inactivityTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, !Task.isCancelled, self.placed, self.joystickTask == nil else { return }
+            if let pending = self.postureTask { await pending.value }
+            guard !Task.isCancelled else { return }
+            if self.posture == .standing { await self.changePosture("sitDown", to: .sitting) }
+            let remaining = max(0, 8 - (CACurrentMediaTime() - start))
+            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            guard !Task.isCancelled, self.placed, self.joystickTask == nil else { return }
+            if self.posture == .sitting { await self.changePosture("lieDown", to: .lying) }
+            // Lie idle loops by itself, not the complete state sequence.
+        }
+    }
+
+    private func ensureStanding() async -> Bool {
+        cancelInactivity()
+        if let pending = postureTask { await pending.value }
+        guard !Task.isCancelled, placed else { return false }
+        if posture == .lying { await changePosture("riseFromLie", to: .sitting) }
+        guard !Task.isCancelled, placed else { return false }
+        if posture == .sitting { await changePosture("standUp", to: .standing) }
+        return !Task.isCancelled && placed && posture == .standing
+    }
+
+    private func playIdle() {
+        posture = .standing
+        showRestLoop()
+        if joystickTask == nil { scheduleInactivity() }
+    }
+
+    @discardableResult
+    private func steerToward(_ destination: Float, dt: Float) -> (angle: Float, error: Float) {
+        let fwd = mover.orientation.act(SIMD3<Float>(0, 0, 1))
+        let current = atan2(fwd.x, fwd.z)
+        let delta = atan2(sin(destination - current), cos(destination - current))
+        let limit = 3.5 * max(0, dt)
+        let angle = current + min(limit, max(-limit, delta))
+        mover.orientation = simd_quatf(angle: angle, axis: SIMD3<Float>(0, 1, 0))
+        let remainder = atan2(sin(destination - angle), cos(destination - angle))
+        return (angle, abs(remainder))
     }
 
     private func stopBark() {
@@ -272,7 +379,17 @@ final class PetScene: NSObject, ObservableObject {
     private func walkOrRun(_ action: PetAction, angle: Float, distance: Float) {
         guard placed, action.speed > 0 else { return }
         stopJoystick(returnToIdle: false)
+        cancelInactivity()
         finishTask?.cancel()
+        commandTask?.cancel()
+        commandTask = Task { @MainActor [weak self] in
+            guard let self, await self.ensureStanding(), !Task.isCancelled else { return }
+            self.performWalkOrRun(action, angle: angle, distance: distance)
+        }
+    }
+
+    private func performWalkOrRun(_ action: PetAction, angle: Float, distance: Float) {
+        guard placed else { return }
         stopBark()
         mover.stopAllAnimations(recursive: false)
         let current = mover.position(relativeTo: nil)
@@ -290,22 +407,23 @@ final class PetScene: NSObject, ObservableObject {
             status = "前方有墙或障碍 · 狗狗停下了"
             return
         }
-        mover.orientation = simd_quatf(angle: direction, axis: SIMD3<Float>(0, 1, 0))
-        guard show(action.rawValue, loop: true, speed: action.playbackRate) else { return }
+        guard show(action.rawValue, loop: true, speed: 0.30) else { return }
         selected = action
         status = abs(direction - angle) > 0.01 ? "发现障碍 · 狗狗绕向空路" : "正在移动：\(action.title)"
-        let vector = heading(direction)
         // Advance meters per second in the same clock as the gait.
         // Rechecking a short segment during movement reacts to newly mapped walls.
         finishTask = Task { @MainActor [weak self] in
             var remaining = travel
+            var motionSpeed: Float = 0
             var last = CACurrentMediaTime()
             var checked = last
             while remaining > 0.001 {
                 try? await Task.sleep(nanoseconds: 16_666_667)
                 guard !Task.isCancelled, let self else { return }
                 let now = CACurrentMediaTime()
-                if now - checked > 0.12 {
+                let dt = Float(min(max(0, now - last), 0.05))
+                let steering = self.steerToward(direction, dt: dt)
+                if now - checked > 0.12 && steering.error < 0.70 {
                     let lookahead = min(remaining, 0.40)
                     if !self.pathClear(from: self.mover.position(relativeTo: nil), angle: direction, distance: lookahead) {
                         self.playIdle()
@@ -314,8 +432,13 @@ final class PetScene: NSObject, ObservableObject {
                     }
                     checked = now
                 }
-                let step = min(remaining, action.speed * Float(min(now - last, 0.05)))
-                self.mover.position += vector * step
+                let braking = sqrt(2 * 3.7 * remaining)
+                let desired = steering.error > 0.70 ? 0 : min(action.speed, braking) * max(0.2, cos(steering.error))
+                motionSpeed += min(3.2 * dt, max(-4.2 * dt, desired - motionSpeed))
+                let native: Float = action == .run ? 4.2 : 0.94
+                self.playback?.speed = max(steering.error > 0.20 ? 0.25 : 0.10, motionSpeed / native)
+                let step = steering.error > 0.70 ? 0 : min(remaining, motionSpeed * dt)
+                self.mover.position += self.heading(steering.angle) * step
                 remaining -= step
                 last = now
             }
@@ -334,17 +457,21 @@ final class PetScene: NSObject, ObservableObject {
         }
         joystickInput = magnitude > 1 ? input / magnitude : input
         guard joystickTask == nil else { return }
+        cancelInactivity()
+        commandTask?.cancel()
         finishTask?.cancel()
         stopBark()
         mover.stopAllAnimations(recursive: false)
         joystickTask = Task { @MainActor [weak self] in
+            guard let self, await self.ensureStanding(), !Task.isCancelled else { return }
+            var motionSpeed: Float = 0
             var last = CACurrentMediaTime()
             var lastCheck = 0.0
             var lastDesired: Float?
             var safeAngle: Float?
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 16_666_667)
-                guard !Task.isCancelled, let self, self.placed else { return }
+                guard !Task.isCancelled, self.placed else { return }
                 let now = CACurrentMediaTime()
                 let dt = Float(min(max(0, now - last), 0.05))
                 last = now
@@ -365,7 +492,7 @@ final class PetScene: NSObject, ObservableObject {
                 // Keep gait playback at the same speed as physical translation.
                 let metersPerSecond: Float = running ? (1.0 + 0.9 * intensity) : (0.22 + 0.72 * intensity)
                 let nativeSpeed: Float = running ? 4.2 : 0.94
-                let animationRate = metersPerSecond / nativeSpeed
+                // Use acceleration-limited world speed for gait playback below.
                 let angleChanged: Bool
                 if let previous = lastDesired {
                     let delta = desired - previous
@@ -379,12 +506,16 @@ final class PetScene: NSObject, ObservableObject {
                     lastDesired = desired
                 }
                 guard let angle = safeAngle else {
+                    motionSpeed = 0
                     if self.selected != nil { self.playIdle() }
                     let message = "前方有障碍 · 请改变方向"
                     if self.status != message { self.status = message }
                     continue
                 }
-                self.mover.orientation = simd_quatf(angle: angle, axis: SIMD3<Float>(0, 1, 0))
+                let steering = self.steerToward(angle, dt: dt)
+                let desiredSpeed = steering.error > 0.75 ? 0 : metersPerSecond * max(0.2, cos(steering.error))
+                motionSpeed += min(3.2 * dt, max(-4.2 * dt, desiredSpeed - motionSpeed))
+                let animationRate = max(steering.error > 0.20 ? 0.25 : 0.10, motionSpeed / nativeSpeed)
                 if self.selected != action {
                     guard self.show(action.rawValue, loop: true, speed: animationRate) else {
                         self.stopJoystick(returnToIdle: false)
@@ -394,7 +525,9 @@ final class PetScene: NSObject, ObservableObject {
                 } else {
                     self.playback?.speed = animationRate
                 }
-                self.mover.position += self.heading(angle) * (metersPerSecond * dt)
+                if steering.error < 0.75 {
+                    self.mover.position += self.heading(steering.angle) * (motionSpeed * dt)
+                }
                 let delta = angle - desired
                 let avoiding = abs(atan2(sin(delta), cos(delta))) > 0.1
                 let message = avoiding ? "正在绕开障碍" : (running ? "摇杆控制 · 跑" : "摇杆控制 · 走")
@@ -409,7 +542,8 @@ final class PetScene: NSObject, ObservableObject {
         joystickTask?.cancel()
         joystickTask = nil
         if wasActive && returnToIdle && placed {
-            playIdle()
+            if postureTask == nil && posture == .standing { playIdle() }
+            else { scheduleInactivity() }
         }
     }
 
@@ -421,7 +555,78 @@ final class PetScene: NSObject, ObservableObject {
             walkOrRun(action, angle: atan2(forward.x, forward.z), distance: action.distance)
             return
         }
+        cancelInactivity()
         finishTask?.cancel()
+        commandTask?.cancel()
+        commandTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if action == .paw || action == .roll {
+                if let pending = self.postureTask { await pending.value }
+                guard !Task.isCancelled else { return }
+                if self.posture == .lying { await self.changePosture("riseFromLie", to: .sitting) }
+                if self.posture == .standing { await self.changePosture("sitDown", to: .sitting) }
+                guard !Task.isCancelled, self.posture == .sitting else { return }
+                let clip = action == .paw ? "pawLibrary" : "rollLibrary"
+                guard self.show(clip, loop: false) else { return }
+                self.selected = action
+                self.status = "正在表演：\(action.title)"
+                self.finishTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(action.duration * 1_000_000_000))
+                    guard !Task.isCancelled, let self else { return }
+                    self.showRestLoop()
+                    self.scheduleInactivity()
+                }
+                return
+            }
+            if action == .lieDown {
+                if let pending = self.postureTask { await pending.value }
+                guard !Task.isCancelled else { return }
+                if self.posture == .standing { await self.changePosture("sitDown", to: .sitting) }
+                guard !Task.isCancelled else { return }
+                if self.posture == .sitting { await self.changePosture("lieDown", to: .lying) }
+                return
+            }
+            guard await self.ensureStanding(), !Task.isCancelled else { return }
+            if action == .spin { self.performSpin() }
+            else { self.performStandingAction(action) }
+        }
+    }
+
+    private func performSpin() {
+        // Use the actual walk gait and curve the dog's ground path; body yaw changes on every frame.
+        guard show("walk", loop: true, speed: 0.55) else { return }
+        selected = .spin
+        status = "正在表演：转圈"
+        let forward = mover.orientation.act(SIMD3<Float>(0, 0, 1))
+        let initial = atan2(forward.x, forward.z)
+        finishTask = Task { @MainActor [weak self] in
+            var arc: Float = 0
+            var last = CACurrentMediaTime()
+            let omega: Float = 1.85
+            let radius: Float = 0.28
+            while arc < 2 * Float.pi {
+                try? await Task.sleep(nanoseconds: 16_666_667)
+                guard !Task.isCancelled, let self, self.placed else { return }
+                let now = CACurrentMediaTime()
+                let dt = Float(min(0.05, max(0, now - last)))
+                last = now
+                let delta = min(omega * dt, 2 * Float.pi - arc)
+                let direction = initial + arc + delta
+                if !self.pathClear(from: self.mover.position(relativeTo: nil), angle: direction, distance: 0.18) {
+                    self.playIdle()
+                    self.status = "附近有障碍，狗狗停下了"
+                    return
+                }
+                let middle = initial + arc + delta * 0.5
+                self.mover.position += self.heading(middle) * radius * delta
+                arc += delta
+                _ = self.steerToward(initial + arc, dt: dt)
+            }
+            self?.playIdle()
+        }
+    }
+
+    private func performStandingAction(_ action: PetAction) {
         stopBark()
         mover.stopAllAnimations(recursive: false)
         if action == .bark {
@@ -441,6 +646,12 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     func reset() {
+        cancelInactivity()
+        commandTask?.cancel()
+        postureSerial += 1
+        postureTask?.cancel()
+        postureTask = nil
+        posture = .standing
         stopJoystick(returnToIdle: false)
         finishTask?.cancel()
         stopBark()
@@ -471,35 +682,24 @@ struct DirectionJoystick: View {
     let onMove: (SIMD2<Float>) -> Void
     let onEnd: () -> Void
     @State private var knob = CGSize.zero
-    private let diameter: CGFloat = 112
-    private let travel: CGFloat = 36
+    private let diameter: CGFloat = 150
+    private let travel: CGFloat = 43
 
     var body: some View {
         ZStack {
-            Circle()
-                .fill(.ultraThinMaterial)
-                .overlay(Circle().strokeBorder(.white.opacity(0.30), lineWidth: 1))
-            Image(systemName: "arrow.up")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.65))
-                .offset(y: -44)
-            Image(systemName: "arrow.down")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.65))
-                .offset(y: 44)
-            Image(systemName: "arrow.left")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.65))
-                .offset(x: -44)
-            Image(systemName: "arrow.right")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.65))
-                .offset(x: 44)
-            Circle()
-                .fill(Color.yellow)
-                .frame(width: 39, height: 39)
-                .shadow(color: .black.opacity(0.25), radius: 5, y: 2)
-                .offset(knob)
+            Color.clear
+            Group {
+                if #available(iOS 26.0, *) {
+                    Circle().fill(.clear)
+                        .frame(width: 70, height: 70)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                } else {
+                    Circle().fill(.ultraThinMaterial)
+                        .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+                        .frame(width: 70, height: 70)
+                }
+            }
+            .offset(knob)
         }
         .frame(width: diameter, height: diameter)
         .contentShape(Circle())
@@ -530,6 +730,7 @@ struct DirectionJoystick: View {
 
 struct DemoView: View {
     @StateObject private var pet = PetScene()
+    @State private var showCredits = false
     var body: some View {
         ZStack {
             ARCameraView(pet: pet).ignoresSafeArea()
@@ -538,6 +739,13 @@ struct DemoView: View {
                     Text("AR Pet Demo")
                         .font(.headline.weight(.semibold))
                     Spacer()
+                    Button { showCredits = true } label: {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(width: 40, height: 40)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .accessibilityLabel("素材鸣谢")
                     Button(action: pet.reset) {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 17, weight: .semibold))
@@ -554,45 +762,51 @@ struct DemoView: View {
                     .background(.ultraThinMaterial, in: Capsule())
                     .padding(.horizontal)
                 Spacer()
-                HStack(spacing: 14) {
-                    DirectionJoystick(enabled: pet.placed, onMove: { pet.setJoystick($0) }, onEnd: { pet.stopJoystick() })
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("移动控制").font(.caption.weight(.semibold))
-                        Text("轻推走 · 重推跑\n松手停止").font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(10)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    Spacer()
-                }
-                .padding(.horizontal, 18)
-                HStack(spacing: 7) {
-                    ForEach(PetAction.allCases) { action in
-                        Button {
-                            pet.play(action)
-                        } label: {
-                            VStack(spacing: 6) {
-                                Image(systemName: action.icon)
-                                    .font(.system(size: 20, weight: .semibold))
-                                Text(action.title).font(.caption.weight(.medium))
+                HStack {
+                    Spacer(minLength: 0)
+                    VStack(spacing: 9) {
+                        ForEach([PetAction.jump, .paw, .lieDown, .roll, .spin, .turnHead, .bark]) { action in
+                            Button { pet.play(action) } label: {
+                                VStack(spacing: 3) {
+                                    Image(systemName: action.icon)
+                                        .font(.system(size: 19, weight: .semibold))
+                                    Text(action.title).font(.caption2.weight(.medium))
+                                }
+                                .frame(width: 55, height: 55)
+                                .foregroundStyle(.white)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 20)
+                                        .strokeBorder(pet.selected == action ? .yellow : .white.opacity(0.22), lineWidth: 1)
+                                }
                             }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 64)
-                            .foregroundStyle(pet.selected == action ? Color.black : Color.white)
-                            .background(pet.selected == action ? Color.yellow : Color.white.opacity(0.13),
-                                        in: RoundedRectangle(cornerRadius: 17))
+                            .buttonStyle(.plain)
+                            .disabled(!pet.placed)
+                            .opacity(pet.placed ? 1 : 0.45)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(!pet.placed)
-                        .opacity(pet.placed ? 1 : 0.45)
                     }
+                    .padding(.trailing, 12)
                 }
-                .padding(10)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 25))
-                .padding(.horizontal, 12)
+                Spacer(minLength: 0)
+                DirectionJoystick(enabled: pet.placed, onMove: { pet.setJoystick($0) }, onEnd: { pet.stopJoystick() })
+                .frame(maxWidth: .infinity)
             }
             .padding(.top, 5)
             .padding(.bottom, 15)
+        }
+        .sheet(isPresented: $showCredits) {
+            NavigationStack {
+                List {
+                    Section("动作素材") {
+                        Link("Animated Dog Sits Rolls Over Shake Paw – LasquetiSpice", destination: URL(string: "https://sketchfab.com/3d-models/d9020159339145e6b9ecd5f3d830830f")!)
+                        Link("CC BY 4.0", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
+                        Text("骨骼动作经过截取、重定向、姿态对齐和地面接触调整。优化下载由 paprika3D 提供。")
+                        Link("Ultimate Animated Animals – Quaternius (CC0)", destination: URL(string: "https://quaternius.com/packs/ultimateanimatedanimals.html")!)
+                    }
+                }
+                .navigationTitle("素材鸣谢")
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showCredits = false } } }
+            }
         }
         .onDisappear { pet.stopJoystick() }
     }

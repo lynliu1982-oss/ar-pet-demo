@@ -59,7 +59,7 @@ def main():
             assert sha(data)==manifest["textures"][name], "Texture revision mismatch"
     base=zlib.decompress(b"".join((model_dir/name).read_bytes() for name in manifest["pieces"]))
     assert sha(base)==manifest["baseHash"], "Repaired mesh checksum incorrect"
-    for name in ["idle","walk","run","jump","turnHead","paw","bark"]:
+    for name in ["idle"] + list(manifest["animations"]):
         if name=="idle":
             layer=base
         else:
