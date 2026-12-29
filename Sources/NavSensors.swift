@@ -94,6 +94,12 @@ actor NavMapper {
                          time: snapshot.timestamp, valid: valid)
     }
 
+    func companionDestination(_ snapshot: NavSnapshot, from dog: NavPoint, owner: NavPoint) -> NavPoint? {
+        guard let survey = review(snapshot, from: dog, via: [], to: .point(dog), debug: false),
+              !Task.isCancelled else { return nil }
+        return CompanionPolicy.destination(grid: survey.grid, from: dog, owner: owner)
+    }
+
     private func rasterize(_ anchor: ARMeshAnchor, _ ground: Float) -> NavSurvey? {
         let mesh = anchor.geometry
         let vertices = mesh.vertices

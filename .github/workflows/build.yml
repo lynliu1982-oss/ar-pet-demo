@@ -2,10 +2,10 @@ name: iOS build check
 on:
   workflow_dispatch:
   push:
-    branches: [main, asset/200k-natural-motion, feature/local-voice-routing, feature/render-look-ab, feature/voice-reaction-corrections, feature/build-9-navigation]
+    branches: [main, asset/200k-natural-motion, feature/local-voice-routing, feature/render-look-ab, feature/voice-reaction-corrections, feature/build-9-navigation, feature/build-10-companion, feature/build-11-fetch, feature/build-12-touch]
 jobs:
   navigation:
-    if: github.ref == 'refs/heads/feature/build-9-navigation'
+    if: startsWith(github.ref, 'refs/heads/feature/build-')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -25,6 +25,11 @@ jobs:
         run: |
           swiftc Sources/PetCommandModel.swift Tests/PetCommandModelTests.swift -o "$RUNNER_TEMP/arpet-command-tests"
           "$RUNNER_TEMP/arpet-command-tests"
+      - name: Test companion policy
+        if: startsWith(github.ref, 'refs/heads/feature/build-') && github.ref != 'refs/heads/feature/build-9-navigation'
+        run: |
+          swiftc Sources/PetCommandModel.swift Sources/PetNavigation.swift Sources/PetCompanionPolicy.swift Tests/PetCompanionPolicyTests.swift -o "$RUNNER_TEMP/arpet-companion-tests"
+          "$RUNNER_TEMP/arpet-companion-tests"
       - name: Install verified XcodeGen universal release
         run: |
           curl -fsSL --retry 2 --max-time 60 https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"

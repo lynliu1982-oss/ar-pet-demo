@@ -61,6 +61,13 @@ final class PetScene: NSObject, ObservableObject {
     private var joystickTask: Task<Void, Never>?
     private var joystickInput = SIMD2<Float>(repeating: 0)
     private var started = false
+    @Published private(set) var companionEnabled = true
+    @Published private(set) var companionActivity = ""
+    private var companionSessionActive = true
+    private var companionTimer: Task<Void, Never>?
+    private var companionOwnsCommand = false
+    private var previousChoice: CompanionChoice?
+
 
     func start() {
         guard !started else { return }
@@ -238,6 +245,7 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     private func cancelInactivity() {
+        cancelCompanionTimer()
         inactivityTask?.cancel()
         inactivityTask = nil
     }
@@ -281,6 +289,9 @@ final class PetScene: NSObject, ObservableObject {
     private func scheduleInactivity(since arrival: TimeInterval? = nil) {
         cancelInactivity()
         guard placed, joystickTask == nil else { return }
+        companionOwnsCommand = false
+        companionActivity = ""
+        scheduleCompanion()
         let start = arrival ?? CACurrentMediaTime()
         inactivityTask = Task { @MainActor [weak self] in
             let untilSit = max(0, 3 - (CACurrentMediaTime() - start))
@@ -594,6 +605,18 @@ final class PetScene: NSObject, ObservableObject {
             status = "该宠物暂不支持这个动作"
             return
         }
+        // Manual commands always win. Ignore neutral joystick updates and release events.
+        if case .joystick(let input) = behavior, simd_length(input) < 0.12 {
+            stopJoystick()
+            return
+        }
+        if case .joystickEnd = behavior {
+            stopJoystick()
+            return
+        }
+        cancelCompanionTimer()
+        companionOwnsCommand = false
+        companionActivity = ""
         switch behavior {
         case .joystick, .joystickEnd: break // Ignore the dead zone and delayed release events.
         default: cancelNavigation()
@@ -625,6 +648,8 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     private func stopCommand(message: String? = nil) {
+        companionOwnsCommand = false
+        companionActivity = ""
         cancelNavigation()
         stopJoystick(returnToIdle: false)
         cancelInactivity()
@@ -784,6 +809,10 @@ final class PetScene: NSObject, ObservableObject {
 
     // Lifecycle stop (not a user command) used when the AR view is removed.
     func suspendInteraction() {
+        companionSessionActive = false
+        companionOwnsCommand = false
+        companionActivity = ""
+        cancelCompanionTimer()
         let wasNavigating = navigationTicket.active
         cancelNavigation()
         if wasNavigating && placed && postureTask == nil { showRestLoop() }
@@ -864,6 +893,7 @@ final class PetScene: NSObject, ObservableObject {
                 if self.posture == .standing { await self.changePosture("sitDown", to: .sitting) }
                 guard !Task.isCancelled else { return }
                 if self.posture == .sitting { await self.changePosture("lieDown", to: .lying) }
+                if !Task.isCancelled { self.scheduleInactivity() }
                 return
             }
             guard await self.ensureStanding(), !Task.isCancelled else { return }
@@ -926,6 +956,10 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     func reset() {
+        companionOwnsCommand = false
+        companionActivity = ""
+        previousChoice = nil
+        cancelCompanionTimer()
         cancelNavigation()
         cancelInactivity()
         commandTask?.cancel()
@@ -946,6 +980,92 @@ final class PetScene: NSObject, ObservableObject {
         placed = false
         selected = nil
         status = "轻点地面重新放置狗狗"
+    }
+}
+
+extension PetScene {
+    func setCompanionEnabled(_ enabled: Bool) {
+        guard enabled != companionEnabled else { return }
+        companionEnabled = enabled
+        if enabled {
+            if inactivityTask != nil { scheduleCompanion() }
+        } else {
+            cancelCompanionTimer()
+            if companionOwnsCommand { stopCommand() }
+            companionOwnsCommand = false
+            companionActivity = ""
+        }
+    }
+
+    func setCompanionSessionActive(_ active: Bool) {
+        companionSessionActive = active
+        if active {
+            if inactivityTask != nil { scheduleCompanion() }
+            else if placed, selected == nil, joystickTask == nil, !navigationTicket.active {
+                scheduleInactivity()
+            }
+        } else {
+            cancelCompanionTimer()
+            if companionOwnsCommand { stopCommand() }
+        }
+    }
+
+    private func cancelCompanionTimer() {
+        companionTimer?.cancel()
+        companionTimer = nil
+    }
+
+    private func scheduleCompanion() {
+        cancelCompanionTimer()
+        guard companionEnabled, companionSessionActive, placed, joystickTask == nil else { return }
+        let delay = CompanionPolicy.delay(after: previousChoice, random: Double.random(in: 0..<1))
+        companionTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.companionEnabled, self.companionSessionActive,
+                  self.placed, self.inactivityTask != nil, self.joystickTask == nil else { return }
+            if self.navigationTicket.active || self.postureTask != nil {
+                self.scheduleCompanion()
+                return
+            }
+            await self.chooseCompanionBehavior()
+        }
+    }
+
+    private func chooseCompanionBehavior() async {
+        guard let owner = ownerLocation(at: CACurrentMediaTime()) else {
+            scheduleCompanion()
+            return
+        }
+        let position = mover.position(relativeTo: nil)
+        let dog = NavPoint(position.x, position.z)
+        let intents = CompanionPolicy.choices(profile: profile, nearOwner: navDistance(owner, dog) < 1.1,
+                                             canNavigate: canNavigate, previous: previousChoice)
+        guard let choice = intents.randomElement() else { scheduleCompanion(); return }
+        var intent: PetIntent?
+        switch choice {
+        case .explore:
+            if let frame = navigationSnapshot(position.y),
+               let target = await mapper.companionDestination(frame, from: dog, owner: owner),
+               !Task.isCancelled, CACurrentMediaTime() - frame.timestamp < 0.65 {
+                intent = .moveTo(SIMD3<Float>(target.x, position.y, target.y))
+            }
+        case .approach: intent = .come
+        case .observe: intent = .lookAtOwner
+        case .sit: intent = .sit
+        case .rest: intent = .perform(.lieDown)
+        case .groom(let action): intent = .perform(action)
+        }
+        guard !Task.isCancelled, companionEnabled, companionSessionActive, placed,
+              inactivityTask != nil, joystickTask == nil, !navigationTicket.active else { return }
+        companionTimer = nil
+        guard let intent, PetCommandRouter.resolve(intent, profile: profile) != nil else {
+            scheduleCompanion()
+            return
+        }
+        previousChoice = choice
+        dispatch(intent)
+        companionOwnsCommand = true
+        companionActivity = choice.title
     }
 }
 
@@ -1217,6 +1337,7 @@ struct DemoView: View {
     @AppStorage("arpet.petName") private var petName = "豆豆"
     @AppStorage("arpet.speechLocale") private var speechLocale = "zh-CN"
     @AppStorage("arpet.voiceAutoEnabled") private var voiceAutoEnabled = true
+    @AppStorage("arpet.companionEnabled") private var companionMode = true
     @State private var showCredits = false
     @State private var showPetSettings = false
     @State private var editedName = ""
@@ -1333,6 +1454,18 @@ struct DemoView: View {
                 .background(.ultraThinMaterial, in: Capsule())
                 .padding(.horizontal)
                 if pet.placed {
+                    Button {
+                        companionMode.toggle()
+                        pet.setCompanionEnabled(companionMode)
+                    } label: {
+                        Label(pet.companionActivity.isEmpty ? (companionMode ? "自主陪伴 · 开" : "自主陪伴 · 关") : pet.companionActivity,
+                              systemImage: companionMode ? "heart.fill" : "heart")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(companionMode ? .yellow : .white)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .accessibilityLabel(companionMode ? "关闭自主陪伴" : "开启自主陪伴")
                     VStack(alignment: .leading, spacing: 5) {
                         Label(voice.status, systemImage: voice.active ? "waveform" : "mic.slash")
                             .font(.caption2.weight(.semibold))
@@ -1478,19 +1611,21 @@ struct DemoView: View {
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showCredits = false } } }
             }
         }
-        .onAppear { pet.configurePetName(petName); startVoiceIfNeeded() }
+        .onAppear { pet.configurePetName(petName); pet.setCompanionEnabled(companionMode); pet.setCompanionSessionActive(scenePhase == .active); startVoiceIfNeeded() }
         .onChange(of: pet.placed) { placed in
             if placed { startVoiceIfNeeded() } else { voice.stop() }
         }
         .onChange(of: showCredits) { showing in
+            pet.setCompanionSessionActive(!showing && !showPetSettings && scenePhase == .active)
             if showing { voice.stop() } else { startVoiceIfNeeded() }
         }
         .onChange(of: showPetSettings) { showing in
+            pet.setCompanionSessionActive(!showing && !showCredits && scenePhase == .active)
             if showing { voice.stop() } else { startVoiceIfNeeded() }
         }
         .onChange(of: scenePhase) { phase in
             if phase != .active { voice.stop(); pet.suspendInteraction() }
-            else { startVoiceIfNeeded() }
+            else { pet.setCompanionSessionActive(!showCredits && !showPetSettings); startVoiceIfNeeded() }
         }
         .onDisappear { voice.stop(); pet.suspendInteraction() }
     }
