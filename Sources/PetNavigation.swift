@@ -62,6 +62,24 @@ struct NavSurvey {
         }
     }
 
+    // Vertices use world x/z and y relative to the dog's support plane.
+    mutating func surface(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>,
+                          permitsFloor: Bool) {
+        let low = min(a.y,b.y,c.y), high = max(a.y,b.y,c.y)
+        let tolerance = NavPolicy.floorTolerance
+        guard high >= -tolerance, low <= NavPolicy.height else { return }
+        let p = NavPoint(a.x,a.z), q = NavPoint(b.x,b.z), r = NavPoint(c.x,c.z)
+        if high > tolerance {
+            triangle(p,q,r,ground: false)
+        } else if permitsFloor && low >= -tolerance {
+            let u = b - a, v = c - a
+            let x = u.y*v.z - u.z*v.y, y = u.z*v.x - u.x*v.z, z = u.x*v.y - u.y*v.x
+            // Reject ramps steeper than about 12 degrees.
+            guard x*x + z*z <= 0.045*y*y else { return }
+            triangle(p,q,r,ground: true)
+        }
+    }
+
     // Rasterize the projected triangle. Only actual triangle interiors add floor.
     // Edges are sampled separately for near-vertical and sub-cell obstructions.
     mutating func triangle(_ a: NavPoint, _ b: NavPoint, _ c: NavPoint, ground: Bool) {
@@ -102,11 +120,13 @@ struct NavGrid {
         guard radius > 0 else { free = measured; return }
         // Erode from boundary cells, including holes in the scan. Unknown is never free.
         let r = radius / NavPolicy.pitch
-        let n = Int(ceil(r))
+        let n = Int(ceil(r)) + 1
         var disk: [(Int,Int)] = []
         for x in -n...n {
-            for z in -n...n where Float(x*x+z*z) <= r*r {
-                disk.append((x,z))
+            for z in -n...n {
+                // The dog and obstacle can both be on their near cell edges.
+                let dx = max(0,abs(x)-1), dz = max(0,abs(z)-1)
+                if Float(dx*dx+dz*dz) <= r*r { disk.append((x,z)) }
             }
         }
         var result = measured
@@ -251,5 +271,34 @@ private struct NavHeap {
             i = child
         }
         return first
+    }
+}
+
+
+// Looking away must not make a newly seen obstacle disappear. Two later
+// observations of the floor may remove depth vetoes, never add walkable cells.
+struct NavDepthHistory {
+    private(set) var blocked = Set<NavCell>()
+    private var clearing = Set<NavCell>()
+
+    mutating func observe(blocked hits: Set<NavCell>, floor: Set<NavCell>) {
+        let clear = blocked.intersection(floor).subtracting(hits)
+        blocked.subtract(clear.intersection(clearing))
+        blocked.formUnion(hits)
+        clearing = clear
+    }
+}
+
+// Integrate on the validated line segment only. Do not round a bend into
+// an adjacent blocked cell while the dog is still rotating.
+struct NavStride {
+    private(set) var speed: Float = 0
+
+    mutating func step(remaining: Float, yawError: Float, delta: Float, cruise: Float) -> Float {
+        let dt = max(0,min(delta,0.05))
+        guard yawError < 0.12, remaining > 0 else { speed = 0; return 0 }
+        let desired = min(cruise,sqrt(2 * 3.5 * remaining))
+        speed += min(3.2 * dt,max(-4.2 * dt,desired - speed))
+        return min(remaining,speed * dt)
     }
 }

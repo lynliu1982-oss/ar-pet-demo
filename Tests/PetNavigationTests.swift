@@ -73,6 +73,33 @@ enum PetNavigationTests {
         precondition(!token.accepts(pending))
         let next = token.begin()
         precondition(token.accepts(next) && !token.accepts(pending))
+        var scan = NavSurvey()
+        typealias V = SIMD3<Float>
+        let a = V(-1,0,-1), b = V(1,0,-1), c = V(0,0,1)
+        scan.surface(a,b,c,permitsFloor: false)
+        precondition(scan.floor.isEmpty)
+        scan.surface(a,b,c,permitsFloor: true)
+        precondition(scan.floor.contains(NavCell(0,0)) && !scan.floor.contains(NavCell(12,10)))
+        scan.surface(V(0,0,-1),V(0,0,1),V(0,2,0),permitsFloor: false)
+        precondition(scan.blocked.contains(NavCell(0,0)))
+        var depth = NavDepthHistory()
+        let box: Set<NavCell> = [NavCell(17,0)]
+        depth.observe(blocked: box, floor: box)
+        depth.observe(blocked: [], floor: [])
+        depth.observe(blocked: [], floor: box)
+        precondition(depth.blocked == box)
+        depth.observe(blocked: [], floor: box)
+        precondition(depth.blocked.isEmpty)
+        var gait = NavStride()
+        precondition(gait.step(remaining: 2, yawError: 1, delta: 0.1, cruise: 0.94) == 0)
+        var distance: Float = 1.409
+        for _ in 0..<180 {
+            let step = gait.step(remaining: distance,yawError: 0,delta: 1/60,cruise: 0.94)
+            precondition(step >= 0 && step <= 0.94/60 && step <= distance)
+            distance -= step
+        }
+        precondition(distance == 0)
+        print("PASS: mesh rasterization, depth persistence and gait bounds")
         print("PASS: straight, four legs, dynamic invalidation, L-wall, blocked, unknown, corner, clearance, recall, downgrade and interruption")
     }
 }
