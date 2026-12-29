@@ -100,6 +100,12 @@ actor NavMapper {
         return CompanionPolicy.destination(grid: survey.grid, from: dog, owner: owner)
     }
 
+    func fetchDestination(_ snapshot: NavSnapshot, from dog: NavPoint, ball: NavPoint) -> NavPoint? {
+        guard let survey = review(snapshot, from: dog, via: [], to: .point(ball), debug: false),
+              !Task.isCancelled else { return nil }
+        return FetchPolicy.pickup(grid: survey.grid, from: dog, ball: ball)
+    }
+
     private func rasterize(_ anchor: ARMeshAnchor, _ ground: Float) -> NavSurvey? {
         let mesh = anchor.geometry
         let vertices = mesh.vertices

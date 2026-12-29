@@ -67,6 +67,11 @@ final class PetScene: NSObject, ObservableObject {
     private var companionTimer: Task<Void, Never>?
     private var companionOwnsCommand = false
     private var previousChoice: CompanionChoice?
+    @Published private(set) var fetching = false
+    private var fetchGeneration: UInt64 = 0
+    private var toyBall: ModelEntity?
+    private var carryTask: Task<Void, Never>?
+
 
 
     func start() {
@@ -92,6 +97,7 @@ final class PetScene: NSObject, ObservableObject {
             hasNavigationDepth = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
             if hasNavigationDepth { config.frameSemantics.insert(.sceneDepth) }
             view.environment.sceneUnderstanding.options.insert(.collision)
+            view.environment.sceneUnderstanding.options.insert(.physics)
             view.environment.sceneUnderstanding.options.insert(.occlusion)
         }
         soundEmitter.position = SIMD3<Float>(0, 0.52, 0.43)
@@ -614,6 +620,7 @@ final class PetScene: NSObject, ObservableObject {
             stopJoystick()
             return
         }
+        cancelFetch()
         cancelCompanionTimer()
         companionOwnsCommand = false
         companionActivity = ""
@@ -648,6 +655,7 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     private func stopCommand(message: String? = nil) {
+        cancelFetch()
         companionOwnsCommand = false
         companionActivity = ""
         cancelNavigation()
@@ -721,7 +729,7 @@ final class PetScene: NSObject, ObservableObject {
 
     // Turn gradually toward the phone's current ground-projected position.
     // A real gait clip supplies a turning-in-place step, with no root teleport.
-    private func faceOwner() async -> Bool {
+    private func faceOwner(toward target: NavPoint? = nil) async -> Bool {
         guard placed, view.session.currentFrame != nil else { return false }
         var last = CACurrentMediaTime()
         var gaitStarted = false
@@ -729,8 +737,8 @@ final class PetScene: NSObject, ObservableObject {
             guard !Task.isCancelled, placed, let camera = view.session.currentFrame?.camera.transform else { return false }
             let now = CACurrentMediaTime()
             let current = mover.position(relativeTo: nil)
-            let dx = camera.columns.3.x - current.x
-            let dz = camera.columns.3.z - current.z
+            let dx = (target?.x ?? camera.columns.3.x) - current.x
+            let dz = (target?.y ?? camera.columns.3.z) - current.z
             if abs(dx) + abs(dz) < 0.08 { return true }
             let desired = atan2(dx, dz)
             let front = mover.orientation.act(SIMD3<Float>(0, 0, 1))
@@ -809,6 +817,7 @@ final class PetScene: NSObject, ObservableObject {
 
     // Lifecycle stop (not a user command) used when the AR view is removed.
     func suspendInteraction() {
+        cancelFetch()
         companionSessionActive = false
         companionOwnsCommand = false
         companionActivity = ""
@@ -956,6 +965,7 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     func reset() {
+        cancelFetch()
         companionOwnsCommand = false
         companionActivity = ""
         previousChoice = nil
@@ -984,6 +994,197 @@ final class PetScene: NSObject, ObservableObject {
 }
 
 extension PetScene {
+    private func cancelFetch() {
+        fetchGeneration &+= 1
+        if fetching {
+            commandTask?.cancel()
+            cancelNavigation()
+        }
+        carryTask?.cancel()
+        carryTask = nil
+        fetching = false
+        toyBall?.removeFromParent()
+        toyBall = nil
+    }
+    
+    // Native physics against the actual LiDAR reconstruction.
+    func throwBall(horizontal: CGFloat = 0, upward: CGFloat = 0) {
+        guard #available(iOS 26.0, *), placed, companionSessionActive, canNavigate,
+              let frame = view.session.currentFrame, ownerLocation(at: CACurrentMediaTime()) != nil,
+              let anchor, profile.species == .dog,
+              PetCommandRouter.resolve(.library(.fetch), profile: profile) != nil else {
+            status = "捡球需要 iOS 26、LiDAR 与已扫描地面"
+            return
+        }
+        cancelFetch()
+        cancelNavigation()
+        cancelInactivity()
+        stopJoystick(returnToIdle: false)
+        commandTask?.cancel()
+        finishTask?.cancel()
+        stopBark()
+        companionOwnsCommand = false
+        companionActivity = ""
+        let ground = mover.position(relativeTo: nil).y
+        let camera = frame.camera.transform
+        let f = SIMD3<Float>(-camera.columns.2.x, 0, -camera.columns.2.z)
+        guard simd_length(f) > 0.08 else {
+            status = "请稍微抬起手机，瞄向前方"
+            scheduleInactivity()
+            return
+        }
+        let forward = simd_normalize(f)
+        let right = SIMD3<Float>(-forward.z, 0, forward.x)
+        let launch = FetchPolicy.launch(horizontal: Float(horizontal), upward: Float(upward))
+        let direction = simd_normalize(forward + right * launch.side)
+        let cameraPoint = SIMD3<Float>(camera.columns.3.x, camera.columns.3.y, camera.columns.3.z)
+        var origin = cameraPoint + direction * 0.42
+        origin.y = max(ground + 0.40, min(ground + 1.45, cameraPoint.y - 0.18))
+        let sphere = MeshResource.generateSphere(radius: FetchPolicy.radius)
+        let ball = ModelEntity(mesh: sphere, materials: [SimpleMaterial(color: .systemOrange, roughness: 0.45, isMetallic: false)])
+        let shape = ShapeResource.generateSphere(radius: FetchPolicy.radius)
+        ball.collision = CollisionComponent(shapes: [shape])
+        let material = PhysicsMaterialResource.generate(friction: 0.60, restitution: 0.52)
+        ball.physicsBody = PhysicsBodyComponent(massProperties: .default, material: material, mode: .dynamic)
+        anchor.addChild(ball)
+        ball.setPosition(origin, relativeTo: nil)
+        ball.physicsMotion = PhysicsMotionComponent(linearVelocity: direction * launch.speed + SIMD3<Float>(0, launch.up, 0))
+        toyBall = ball
+        fetching = true
+        let generation = fetchGeneration
+        let id = navigationTicket.begin()
+        status = "球已抛出 · 等它停下来"
+        commandTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var delivered = false
+            defer {
+                if self.fetchGeneration == generation {
+                    self.carryTask?.cancel()
+                    self.carryTask = nil
+                    self.fetching = false
+                    self.navigationTicket.cancel()
+                    self.scanResponse = nil
+                    if !delivered {
+                        self.toyBall?.removeFromParent()
+                        self.toyBall = nil
+                    }
+                    if !Task.isCancelled && self.placed {
+                        let message = self.status
+                        self.playIdle()
+                        self.status = message
+                    }
+                }
+            }
+            guard await self.ensureStanding(), !Task.isCancelled else { return }
+            self.showRestLoop()
+            guard let landed = await self.waitForBall(ball, ground: ground, origin: origin),
+                  !Task.isCancelled, self.navigationTicket.accepts(id),
+                  let snapshot = self.navigationSnapshot(ground) else {
+                if !Task.isCancelled { self.status = "球未在已扫描地面稳定停下 · 请重新抛球" }
+                return
+            }
+            let position = self.mover.position(relativeTo: nil)
+            let ballPoint = NavPoint(landed.x, landed.z)
+            guard let stance = await self.mapper.fetchDestination(snapshot, from: NavPoint(position.x,position.z), ball: ballPoint),
+                  !Task.isCancelled, self.navigationTicket.accepts(id) else {
+                if !Task.isCancelled { self.status = "球的位置不可达 · 请换个方向抛球" }
+                return
+            }
+            self.status = "去找球"
+            guard await self.follow(.point(stance), id: id) != nil,
+                  !Task.isCancelled, self.navigationTicket.accepts(id),
+                  await self.faceOwner(toward: ballPoint) else { return }
+            guard await self.pickUpBall(ball), !Task.isCancelled else {
+                if !Task.isCancelled { self.status = "嘴部没有碰到球 · 请重新抛球" }
+                return
+            }
+            self.startCarrying(ball)
+            guard let currentOwner = self.ownerLocation(at: CACurrentMediaTime()) else { return }
+            self.status = "叼球回到主人身边"
+            self.scanResponse = nil
+            guard await self.follow(.owner(currentOwner), id: id) != nil,
+                  !Task.isCancelled, self.navigationTicket.accepts(id),
+                  await self.faceOwner() else { return }
+            self.carryTask?.cancel()
+            self.carryTask = nil
+            ball.collision = CollisionComponent(shapes: [shape])
+            ball.physicsBody = PhysicsBodyComponent(massProperties: .default, material: material, mode: .dynamic)
+            ball.physicsMotion = PhysicsMotionComponent()
+            delivered = true
+            self.status = "\(self.profile.name) 把球带回来啦"
+        }
+    }
+
+    private func waitForBall(_ ball: ModelEntity, ground: Float, origin: SIMD3<Float>) async -> SIMD3<Float>? {
+        var settle = FetchSettle()
+        for _ in 0..<160 {
+            try? await Task.sleep(nanoseconds: 70_000_000)
+            guard !Task.isCancelled, fetching, placed, ownerLocation(at: CACurrentMediaTime()) != nil else { return nil }
+            let center = ball.position(relativeTo: nil)
+            guard center.y >= ground - 0.18, simd_distance(center, origin) <= 4.5 else { return nil }
+            if settle.observe(center, ground: ground) { return center }
+        }
+        return nil
+    }
+
+    private func liveJoint(_ leaf: String) -> SIMD3<Float>? {
+        guard #available(iOS 26.0, *), let currentModel, let rig = PetMotionBank.findRig(currentModel),
+              let name = rig.jointNames.first(where: { $0.split(separator: "/").last == Substring(leaf) }) else { return nil }
+        let pinName = "arpet-" + leaf
+        let pin = rig.pins[pinName] ?? rig.pins.set(named: pinName, skeletalJointName: name)
+        return pin.position(relativeTo: nil)
+    }
+
+    private func liveMouth() -> SIMD3<Float>? {
+        guard let jaw = liveJoint("jaw"), let head = liveJoint("head") else { return nil }
+        let direction = jaw - head
+        guard simd_length(direction) > 0.005 else { return jaw }
+        return jaw + simd_normalize(direction) * 0.055
+    }
+
+    private func pickUpBall(_ ball: ModelEntity) async -> Bool {
+        do {
+            let entity = try load("idle")
+            guard let rig = PetMotionBank.findRig(entity) else { return false }
+            let (animation, duration) = try PetMotionBank.animation(.fetch, on: rig)
+            playback?.stop()
+            currentModel?.removeFromParent()
+            mover.addChild(entity)
+            currentModel = entity
+            playback = rig.playAnimation(animation, transitionDuration: 0.12, startsPaused: false)
+            selected = nil
+            status = "正在叼球"
+            var held = false
+            let start = CACurrentMediaTime()
+            while CACurrentMediaTime() - start < duration {
+                guard !Task.isCancelled, fetching, placed else { return false }
+                if let mouth = liveMouth() {
+                    if !held, simd_distance(mouth, ball.position(relativeTo: nil)) <= FetchPolicy.contactDistance {
+                        held = true
+                        ball.physicsBody = nil
+                        ball.physicsMotion = nil
+                        ball.collision = nil
+                    }
+                    if held { ball.setPosition(mouth, relativeTo: nil) }
+                }
+                try? await Task.sleep(nanoseconds: 16_666_667)
+            }
+            return held
+        } catch {
+            return false
+        }
+    }
+
+    private func startCarrying(_ ball: ModelEntity) {
+        carryTask?.cancel()
+        carryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled, let self, self.fetching, self.placed {
+                if let mouth = self.liveMouth() { ball.setPosition(mouth, relativeTo: nil) }
+                try? await Task.sleep(nanoseconds: 16_666_667)
+            }
+        }
+    }
+
     func setCompanionEnabled(_ enabled: Bool) {
         guard enabled != companionEnabled else { return }
         companionEnabled = enabled
@@ -1006,7 +1207,7 @@ extension PetScene {
             }
         } else {
             cancelCompanionTimer()
-            if companionOwnsCommand { stopCommand() }
+            if companionOwnsCommand || fetching { stopCommand() }
         }
     }
 
@@ -1466,6 +1667,21 @@ struct DemoView: View {
                             .background(.ultraThinMaterial, in: Capsule())
                     }
                     .accessibilityLabel(companionMode ? "关闭自主陪伴" : "开启自主陪伴")
+                    HStack(spacing: 8) {
+                        Text(pet.fetching ? "捡球中…" : "滑动抛球")
+                            .font(.caption.weight(.semibold))
+                        Image(systemName: "tennisball.fill").foregroundStyle(.orange)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .contentShape(Capsule())
+                    .gesture(DragGesture(minimumDistance: 0).onEnded { value in
+                        pet.throwBall(horizontal: value.translation.width, upward: -value.translation.height)
+                    })
+                    .accessibilityLabel("抛球捡球")
+                    .accessibilityHint("点击抛球，滑动改变方向和力度")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { pet.throwBall() }
                     VStack(alignment: .leading, spacing: 5) {
                         Label(voice.status, systemImage: voice.active ? "waveform" : "mic.slash")
                             .font(.caption2.weight(.semibold))
