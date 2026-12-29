@@ -51,6 +51,10 @@ final class PetLookController {
         }
     }
 
+    func discardUnusedMaterials() {
+        originals = originals.filter { $0.value.entity != nil }
+    }
+
     @discardableResult
     func apply(to root: Entity, preset: PetLookPreset) -> Int {
         originals = originals.filter { $0.value.entity != nil }

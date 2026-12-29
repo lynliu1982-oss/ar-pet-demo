@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import RealityKit
 import ARKit
@@ -47,7 +48,9 @@ final class PetScene: NSObject, ObservableObject {
     private enum ScanResponse { case ready(NavReview?) }
     private var scanResponse: ScanResponse?
     private let mapper = NavMapper()
-    private var currentModel: Entity?
+    private var currentModel: Entity? {
+        didSet { if currentModel !== oldValue { readMouth = nil; mouthModel = nil } }
+    }
     private var models: [String: Entity] = [:]
     private var cacheOrder: [String] = []
     private enum RestPosture { case standing, sitting, lying }
@@ -72,15 +75,11 @@ final class PetScene: NSObject, ObservableObject {
     private var fetchGeneration: UInt64 = 0
     private var toyBall: ModelEntity?
     private var carryTask: Task<Void, Never>?
-    @Published private(set) var handEnabled = false
-    @Published private(set) var handStatus = "手势互动 · 关"
-    private let handWorker = PetHandWorker()
-    private var handTask: Task<Void, Never>?
-    private var touchLatch = TouchLatch()
-
-
-
-
+    private var pendingModels = [String: Task<Entity, Error>]()
+    private var restTask: Task<Void, Never>?
+    private var settleTask: Task<Void, Never>?
+    private weak var mouthModel: Entity?
+    private var readMouth: (() -> SIMD3<Float>?)?
     func start() {
         guard !started else { return }
         started = true
@@ -104,13 +103,13 @@ final class PetScene: NSObject, ObservableObject {
             hasNavigationDepth = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
             if hasNavigationDepth { config.frameSemantics.insert(.sceneDepth) }
             view.environment.sceneUnderstanding.options.insert(.collision)
-            if fetchEnabled { view.environment.sceneUnderstanding.options.insert(.physics) }
             view.environment.sceneUnderstanding.options.insert(.occlusion)
         }
         soundEmitter.position = SIMD3<Float>(0, 0.52, 0.43)
         mover.addChild(soundEmitter)
         view.session.run(config)
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(place(_:))))
+        Task { @MainActor [weak self] in _ = try? await self?.load("sitIdle") }
     }
 
     private func prepareLookResources() {
@@ -182,6 +181,7 @@ final class PetScene: NSObject, ObservableObject {
             return
         }
         let world = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
+        guard abs(world.x) < 10000, abs(world.y) < 10000, abs(world.z) < 10000 else { return }
         if placed {
             dispatch(.moveTo(world))
             return
@@ -203,26 +203,47 @@ final class PetScene: NSObject, ObservableObject {
         posture = .sitting
         showRestLoop()
         scheduleInactivity()
-        startHandTrackingIfNeeded()
     }
 
-    private func load(_ name: String) throws -> Entity {
+    // Start one asynchronous USDZ request per clip, shared by prefetch and playback.
+    // Cache the result even when the first waiting command has been superseded.
+    private func load(_ name: String) async throws -> Entity {
+        try Task.checkCancellation()
         if let cached = models[name] {
             cacheOrder.removeAll { $0 == name }
             cacheOrder.append(name)
             return cached
         }
+        if let request = pendingModels[name] { return try await request.value }
         guard let url = Bundle.main.url(forResource: name, withExtension: "usdz") else {
             throw NSError(domain: "ARPetDemo", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到 \(name).usdz"])
         }
-        let entity = try Entity.load(contentsOf: url)
-        models[name] = entity
-        _ = lookController.apply(to: entity, preset: lookPreset)
-        cacheOrder.append(name)
-        while models.count > 4, let victim = cacheOrder.first(where: { $0 != name && models[$0] !== currentModel }) {
+        // Bound peak residency before requesting another skinned model.
+        while let busy = pendingModels.values.first {
+            _ = try? await busy.value
+            try Task.checkCancellation()
+            await Task.yield()
+            if let cached = models[name] { return cached }
+            if let shared = pendingModels[name] { return try await shared.value }
+        }
+        while models.count >= 3, let victim = cacheOrder.first(where: { models[$0] !== currentModel }) {
             models.removeValue(forKey: victim)
             cacheOrder.removeAll { $0 == victim }
         }
+        lookController.discardUnusedMaterials()
+        let request = Task { @MainActor () throws -> Entity in
+            if #available(iOS 18, *) {
+                return try await Entity(contentsOf: url)
+            }
+            for try await entity in Entity.loadAsync(contentsOf: url).values { return entity }
+            throw CancellationError()
+        }
+        pendingModels[name] = request
+        defer { pendingModels[name] = nil }
+        let entity = try await request.value
+        models[name] = entity
+        _ = lookController.apply(to: entity, preset: lookPreset)
+        cacheOrder.append(name)
         return entity
     }
 
@@ -235,9 +256,12 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     @discardableResult
-    private func show(_ name: String, loop: Bool, speed: Float = 1) -> Bool {
+    private func show(_ name: String, loop: Bool, speed: Float = 1, resting: Bool = false) async -> Bool {
+        guard !Task.isCancelled, placed else { return false }
+        if !resting { restTask?.cancel() }
         do {
-            let entity = try load(name)
+            let entity = try await load(name)
+            guard !Task.isCancelled, placed else { return false }
             guard let animated = animatedChild(entity),
                   let animation = animated.availableAnimations.first else {
                 status = "动画资源未能加载：\(name)"
@@ -253,6 +277,7 @@ final class PetScene: NSObject, ObservableObject {
             playback?.speed = speed
             return true
         } catch {
+            guard !Task.isCancelled, placed else { return false }
             status = "模型加载失败：\(error.localizedDescription)"
             return false
         }
@@ -266,13 +291,16 @@ final class PetScene: NSObject, ObservableObject {
 
     private func showRestLoop() {
         selected = nil
+        let clip: String
         switch posture {
-        case .standing:
-            if show("idle", loop: true) { status = "狗狗站着 · 拖动摇杆控制" }
-        case .sitting:
-            if show("sitIdle", loop: true) { status = "狗狗坐着 · 随时可以叫它起来" }
-        case .lying:
-            if show("lieIdle", loop: true) { status = "狗狗趴着休息 · 随时可以叫它起来" }
+        case .standing: clip = "idle"; status = "狗狗站着 · 拖动摇杆控制"
+        case .sitting: clip = "sitIdle"; status = "狗狗坐着 · 随时可以叫它起来"
+        case .lying: clip = "lieIdle"; status = "狗狗趴着休息 · 随时可以叫它起来"
+        }
+        restTask?.cancel()
+        restTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            _ = await self.show(clip, loop: true, resting: true)
         }
     }
 
@@ -285,7 +313,7 @@ final class PetScene: NSObject, ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             self.selected = nil
-            guard self.show(clip, loop: false) else {
+            guard await self.show(clip, loop: false) else {
                 if self.postureSerial == serial { self.postureTask = nil }
                 return
             }
@@ -441,11 +469,11 @@ final class PetScene: NSObject, ObservableObject {
         commandTask?.cancel()
         commandTask = Task { @MainActor [weak self] in
             guard let self, await self.ensureStanding(), !Task.isCancelled else { return }
-            self.performWalkOrRun(action, angle: angle, distance: distance)
+            await self.performWalkOrRun(action, angle: angle, distance: distance)
         }
     }
 
-    private func performWalkOrRun(_ action: PetAction, angle: Float, distance: Float) {
+    private func performWalkOrRun(_ action: PetAction, angle: Float, distance: Float) async {
         guard placed else { return }
         stopBark()
         mover.stopAllAnimations(recursive: false)
@@ -464,7 +492,7 @@ final class PetScene: NSObject, ObservableObject {
             status = "前方有墙或障碍 · 狗狗停下了"
             return
         }
-        guard show(action.rawValue, loop: true, speed: 0.30) else { return }
+        guard await show(action.rawValue, loop: true, speed: 0.30) else { return }
         selected = action
         status = abs(direction - angle) > 0.01 ? "发现障碍 · 狗狗绕向空路" : "正在移动：\(action.title)"
         // Advance meters per second in the same clock as the gait.
@@ -576,11 +604,14 @@ final class PetScene: NSObject, ObservableObject {
                 motionSpeed += min(3.2 * dt, max(-4.2 * dt, desiredSpeed - motionSpeed))
                 let animationRate = max(steering.error > 0.20 ? 0.25 : 0.10, motionSpeed / nativeSpeed)
                 if self.selected != action {
-                    guard self.show(action.rawValue, loop: true, speed: animationRate) else {
+                    guard await self.show(action.rawValue, loop: true, speed: animationRate) else {
+                        if Task.isCancelled { return }
                         self.stopJoystick(returnToIdle: false)
                         return
                     }
                     self.selected = action
+                    lastCheck = 0
+                    continue
                 } else {
                     self.playback?.speed = animationRate
                 }
@@ -754,7 +785,7 @@ final class PetScene: NSObject, ObservableObject {
             let difference = abs(atan2(sin(desired - yaw), cos(desired - yaw)))
             if difference < 0.035 { return true }
             if difference > 0.22 && !gaitStarted {
-                _ = show("walk", loop: true, speed: 0.28)
+                guard await show("walk", loop: true, speed: 0.28) else { return false }
                 gaitStarted = true
             }
             _ = steerToward(desired, dt: Float(min(max(now - last, 0.001), 0.05)))
@@ -786,7 +817,7 @@ final class PetScene: NSObject, ObservableObject {
             return
         }
         // End the original gait before the standing-aligned silent head lift.
-        guard show("lookUp", loop: false) else { playIdle(since: arrival); return }
+        guard await show("lookUp", loop: false) else { if Task.isCancelled { return }; playIdle(since: arrival); return }
         status = "\(profile.name) 正在看你"
         try? await Task.sleep(nanoseconds: 2_340_000_000)
         guard !Task.isCancelled else { return }
@@ -806,7 +837,7 @@ final class PetScene: NSObject, ObservableObject {
             switch sound {
             case .bark:
                 // The baked clip is aligned to standing idle, lifts the head, then has exactly two jaw pulses.
-                guard self.show("bark", loop: false) else { self.playIdle(); return }
+                guard await self.show("bark", loop: false) else { if Task.isCancelled { return }; self.playIdle(); return }
                 self.status = "\(self.profile.name) 在回应你"
                 self.barkEchoUntil = CACurrentMediaTime() + 2.2
                 self.playBark()
@@ -826,7 +857,6 @@ final class PetScene: NSObject, ObservableObject {
     // Lifecycle stop (not a user command) used when the AR view is removed.
     func suspendInteraction() {
         let wasBusy = fetching || navigationTicket.active || joystickTask != nil || selected != nil
-        stopHandTracking()
         cancelFetch()
         companionSessionActive = false
         companionOwnsCommand = false
@@ -852,9 +882,11 @@ final class PetScene: NSObject, ObservableObject {
         commandTask = Task { @MainActor [weak self] in
             guard let self, await self.ensureStanding(), !Task.isCancelled else { return }
             do {
-                let entity = try self.load("idle")
+                let entity = try await self.load("idle")
                 guard let rig = PetMotionBank.findRig(entity) else { throw PetMotionBank.MotionError.incompatible }
-                let (animation, duration) = try PetMotionBank.animation(action, on: rig)
+                let (animation, duration) = try await PetMotionBank.animation(action, on: rig)
+                try Task.checkCancellation()
+                self.restTask?.cancel()
                 self.playback?.stop()
                 self.currentModel?.removeFromParent()
                 self.mover.addChild(entity)
@@ -868,6 +900,7 @@ final class PetScene: NSObject, ObservableObject {
                 guard !Task.isCancelled else { return }
                 self.playIdle()
             } catch {
+                guard !Task.isCancelled else { return }
                 self.playIdle()
                 self.status = error.localizedDescription
             }
@@ -894,7 +927,7 @@ final class PetScene: NSObject, ObservableObject {
                 if self.posture == .standing { await self.changePosture("sitDown", to: .sitting) }
                 guard !Task.isCancelled, self.posture == .sitting else { return }
                 let clip = action == .paw ? "pawLibrary" : "rollLibrary"
-                guard self.show(clip, loop: false) else { return }
+                guard await self.show(clip, loop: false) else { return }
                 self.selected = action
                 self.status = "正在表演：\(action.title)"
                 self.finishTask = Task { @MainActor [weak self] in
@@ -915,14 +948,14 @@ final class PetScene: NSObject, ObservableObject {
                 return
             }
             guard await self.ensureStanding(), !Task.isCancelled else { return }
-            if action == .spin { self.performSpin() }
-            else { self.performStandingAction(action) }
+            if action == .spin { await self.performSpin() }
+            else { await self.performStandingAction(action) }
         }
     }
 
-    private func performSpin() {
+    private func performSpin() async {
         // Use the actual walk gait and curve the dog's ground path; body yaw changes on every frame.
-        guard show("walk", loop: true, speed: 0.55) else { return }
+        guard await show("walk", loop: true, speed: 0.55) else { return }
         selected = .spin
         status = "正在表演：转圈"
         let forward = mover.orientation.act(SIMD3<Float>(0, 0, 1))
@@ -954,15 +987,15 @@ final class PetScene: NSObject, ObservableObject {
         }
     }
 
-    private func performStandingAction(_ action: PetAction) {
+    private func performStandingAction(_ action: PetAction) async {
         stopBark()
         mover.stopAllAnimations(recursive: false)
         if action == .bark {
             // Audio and the authored head/jaw clip start in the same action.
-            if !show("bark", loop: false) { _ = show("idle", loop: true) }
+            guard await show("bark", loop: false) else { if !Task.isCancelled { playIdle() }; return }
             playBark()
         } else {
-            guard show(action.rawValue, loop: false) else { return }
+            guard await show(action.rawValue, loop: false) else { return }
         }
         selected = action
         status = "正在表演：\(action.title)"
@@ -974,7 +1007,8 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     func reset() {
-        stopHandTracking()
+        restTask?.cancel()
+        readMouth = nil
         cancelFetch()
         companionOwnsCommand = false
         companionActivity = ""
@@ -1004,88 +1038,67 @@ final class PetScene: NSObject, ObservableObject {
 }
 
 extension PetScene {
-    func setHandEnabled(_ enabled: Bool) {
-        handEnabled = enabled
-        if enabled { startHandTrackingIfNeeded() }
-        else { stopHandTracking() }
+    func trimModelCache() {
+        models = models.filter { $0.value === currentModel }
+        cacheOrder.removeAll { models[$0] == nil }
+        readMouth = nil
+        PetMotionBank.clearCache()
+        lookController.discardUnusedMaterials()
     }
 
-    private func stopHandTracking() {
-        handTask?.cancel()
-        handTask = nil
-        touchLatch = TouchLatch()
-        handStatus = handEnabled ? "手势互动 · 暂停" : "手势互动 · 关"
+    // Enable reconstruction physics only while a ball can actually collide.
+    private func setBallPhysics(_ enabled: Bool) {
+        if enabled && hasSceneMesh { view.environment.sceneUnderstanding.options.insert(.physics) }
+        else { view.environment.sceneUnderstanding.options.remove(.physics) }
     }
 
-    private func startHandTrackingIfNeeded() {
-        guard handEnabled, companionSessionActive, placed, handTask == nil else { return }
-        guard #available(iOS 26.0, *), hasNavigationDepth else {
-            handStatus = "需要 LiDAR 深度 · 可用动作按钮互动"
-            return
-        }
-        handStatus = "伸手靠近头或前爪"
-        handTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 130_000_000)
-                guard let self, !Task.isCancelled, self.placed, self.handEnabled, self.companionSessionActive else { return }
-                // A manual command, navigation, or fetch game has priority.
-                guard self.inactivityTask != nil, self.joystickTask == nil, !self.navigationTicket.active,
-                      !self.fetching, self.postureTask == nil,
-                      let frame = self.view.session.currentFrame,
-                      self.ownerLocation(at: CACurrentMediaTime()) != nil,
-                      let input = PetHandInput(frame) else {
-                    self.touchLatch.clearPending()
-                    continue
+    private func freezeBall(_ ball: ModelEntity) {
+        ball.physicsMotion = nil
+        ball.physicsBody = nil
+        ball.collision = nil
+        setBallPhysics(false)
+    }
+
+    private func settleReturnedBall(_ ball: ModelEntity, ground: Float) {
+        settleTask?.cancel()
+        settleTask = Task { @MainActor [weak self, weak ball] in
+            var settle = FetchSettle()
+            for _ in 0..<60 {
+                try? await Task.sleep(nanoseconds: 70_000_000)
+                guard !Task.isCancelled, let self, let ball, self.toyBall === ball else { return }
+                if settle.observe(ball.position(relativeTo: nil), ground: ground) {
+                    self.freezeBall(ball)
+                    return
                 }
-                let sample = await self.handWorker.sample(input)
-                guard !Task.isCancelled, self.placed, self.handEnabled, self.companionSessionActive,
-                      self.inactivityTask != nil, self.joystickTask == nil, !self.navigationTicket.active,
-                      !self.fetching, self.postureTask == nil,
-                      CACurrentMediaTime() - input.timestamp < 0.45 else { continue }
-                let zone: PetTouchZone?
-                if let sample, let head = self.liveJoint("head") {
-                    let paws = [self.liveJoint("frontFoot_L"), self.liveJoint("frontFoot_R")].compactMap { $0 }
-                    zone = TouchPolicy.zone(sample: sample, head: head, paws: paws)
-                    if zone == nil { self.updateHandStatus("手已识别 · 请靠近狗狗") }
-                    else { self.updateHandStatus(zone == .head ? "靠近头部" : "靠近前爪") }
-                } else {
-                    zone = nil
-                    self.updateHandStatus("等待手部与可靠深度")
-                }
-                guard let triggered = self.touchLatch.observe(zone, at: CACurrentMediaTime()) else { continue }
-                let intent: PetIntent = triggered == .head ? .lookAtOwner : .perform(.paw)
-                guard PetCommandRouter.resolve(intent, profile: self.profile) != nil else { continue }
-                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-                self.dispatch(intent)
-                self.updateHandStatus(triggered == .head ? "\(self.profile.name) 感受到你的抚摸" : "\(self.profile.name) 伸爪回应")
             }
+            guard !Task.isCancelled, let ball, let self, self.toyBall === ball else { return }
+            self.freezeBall(ball)
+            ball.removeFromParent()
+            self.toyBall = nil
         }
     }
 
-    private func updateHandStatus(_ value: String) {
-        if handStatus != value { handStatus = value }
-    }
-    
     private func cancelFetch() {
+        guard fetching || toyBall != nil else { return }
         fetchGeneration &+= 1
         if fetching {
             commandTask?.cancel()
             cancelNavigation()
         }
+        settleTask?.cancel()
+        settleTask = nil
         carryTask?.cancel()
         carryTask = nil
         fetching = false
         toyBall?.removeFromParent()
         toyBall = nil
+        setBallPhysics(false)
     }
-    
+
     func setFetchEnabled(_ enabled: Bool) {
         fetchEnabled = enabled
         if !enabled {
             if fetching { stopCommand() } else { cancelFetch() }
-            view.environment.sceneUnderstanding.options.remove(.physics)
-        } else if hasSceneMesh {
-            view.environment.sceneUnderstanding.options.insert(.physics)
         }
     }
 
@@ -1133,6 +1146,7 @@ extension PetScene {
         body.angularDamping = 0.75
         let ballBody = body
         ball.physicsBody = ballBody
+        setBallPhysics(true)
         anchor.addChild(ball)
         ball.setPosition(origin, relativeTo: nil)
         ball.physicsMotion = PhysicsMotionComponent(linearVelocity: direction * launch.speed + SIMD3<Float>(0, launch.up, 0))
@@ -1152,6 +1166,7 @@ extension PetScene {
                     self.navigationTicket.cancel()
                     self.scanResponse = nil
                     if !delivered {
+                    self.setBallPhysics(false)
                         self.toyBall?.removeFromParent()
                         self.toyBall = nil
                     }
@@ -1170,6 +1185,7 @@ extension PetScene {
                 if !Task.isCancelled { self.status = "球未在已扫描地面稳定停下 · 请重新抛球" }
                 return
             }
+            self.freezeBall(ball)
             let position = self.mover.position(relativeTo: nil)
             let ballPoint = NavPoint(landed.x, landed.z)
             guard let stance = await self.mapper.fetchDestination(snapshot, from: NavPoint(position.x,position.z), ball: ballPoint),
@@ -1194,9 +1210,11 @@ extension PetScene {
                   await self.faceOwner() else { return }
             self.carryTask?.cancel()
             self.carryTask = nil
+            self.setBallPhysics(true)
             ball.collision = CollisionComponent(shapes: [shape])
             ball.physicsBody = ballBody
             ball.physicsMotion = PhysicsMotionComponent()
+            self.settleReturnedBall(ball, ground: ground)
             delivered = true
             self.status = "\(self.profile.name) 把球带回来啦"
         }
@@ -1214,26 +1232,33 @@ extension PetScene {
         return nil
     }
 
-    private func liveJoint(_ leaf: String) -> SIMD3<Float>? {
-        guard #available(iOS 26.0, *), let currentModel, let rig = PetMotionBank.findRig(currentModel),
-              let name = rig.jointNames.first(where: { $0.split(separator: "/").last == Substring(leaf) }) else { return nil }
-        let pinName = "arpet-" + leaf
-        let pin = rig.pins[pinName] ?? rig.pins.set(named: pinName, skeletalJointName: name)
-        return pin.position(relativeTo: nil)
-    }
-
+    // Resolve the two skeletal pins once per active model. Per-frame work is
+    // limited to reading their current positions and updating the ball.
     private func liveMouth() -> SIMD3<Float>? {
-        guard let jaw = liveJoint("jaw"), let head = liveJoint("head") else { return nil }
-        let direction = jaw - head
-        guard simd_length(direction) > 0.005 else { return jaw }
-        return jaw + simd_normalize(direction) * 0.055
+        guard #available(iOS 26.0, *), let model = currentModel else { return nil }
+        if mouthModel === model, let readMouth { return readMouth() }
+        guard let rig = PetMotionBank.findRig(model) else { return nil }
+        let names = rig.jointNames
+        guard let jawName = names.first(where: { $0.split(separator: "/").last == "jaw" }),
+              let headName = names.first(where: { $0.split(separator: "/").last == "head" }) else { return nil }
+        let jaw = rig.pins["arpet-jaw"] ?? rig.pins.set(named: "arpet-jaw", skeletalJointName: jawName)
+        let head = rig.pins["arpet-head"] ?? rig.pins.set(named: "arpet-head", skeletalJointName: headName)
+        mouthModel = model
+        readMouth = {
+            let p = jaw.position(relativeTo: nil)
+            let direction = p - head.position(relativeTo: nil)
+            return simd_length(direction) > 0.005 ? p + simd_normalize(direction) * 0.055 : p
+        }
+        return readMouth?()
     }
 
     private func pickUpBall(_ ball: ModelEntity) async -> Bool {
         do {
-            let entity = try load("idle")
+            let entity = try await load("idle")
             guard let rig = PetMotionBank.findRig(entity) else { return false }
-            let (animation, duration) = try PetMotionBank.animation(.fetch, on: rig)
+            let (animation, duration) = try await PetMotionBank.animation(.fetch, on: rig)
+            try Task.checkCancellation()
+            restTask?.cancel()
             playback?.stop()
             currentModel?.removeFromParent()
             mover.addChild(entity)
@@ -1288,13 +1313,11 @@ extension PetScene {
     func setCompanionSessionActive(_ active: Bool) {
         companionSessionActive = active
         if active {
-            startHandTrackingIfNeeded()
             if inactivityTask != nil { scheduleCompanion() }
             else if placed, selected == nil, joystickTask == nil, !navigationTicket.active {
                 scheduleInactivity()
             }
         } else {
-            stopHandTracking()
             cancelCompanionTimer()
             if companionOwnsCommand || fetching { stopCommand() }
         }
@@ -1327,6 +1350,10 @@ extension PetScene {
             return
         }
         let position = mover.position(relativeTo: nil)
+        guard abs(position.x) < 10000, abs(position.y) < 10000, abs(position.z) < 10000 else {
+            scheduleCompanion()
+            return
+        }
         let dog = NavPoint(position.x, position.z)
         let intents = CompanionPolicy.choices(profile: profile, nearOwner: navDistance(owner, dog) < 1.1,
                                              canNavigate: canNavigate, previous: previousChoice)
@@ -1412,6 +1439,7 @@ private extension PetScene {
         guard let frame = view.session.currentFrame, case .normal = frame.camera.trackingState,
               now - frame.timestamp < 0.35, anchor?.isAnchored == true else { return nil }
         let p = frame.camera.transform.columns.3
+        guard abs(p.x) < 10000, abs(p.z) < 10000 else { return nil }
         return NavPoint(p.x,p.z)
     }
 
@@ -1530,7 +1558,7 @@ private extension PetScene {
                     path.removeFirst()
                 } else {
                     if !walking {
-                        guard show("walk",loop: true,speed: 0.28) else { return nil }
+                        guard await show("walk",loop: true,speed: 0.28) else { return nil }
                         walking = true
                         selected = .walk
                         last = CACurrentMediaTime()
@@ -1629,7 +1657,6 @@ struct DemoView: View {
     @AppStorage("arpet.voiceAutoEnabled") private var voiceAutoEnabled = true
     @AppStorage("arpet.companionEnabled") private var companionMode = true
     @AppStorage("arpet.fetchEnabled") private var ballMode = true
-    @AppStorage("arpet.handEnabled") private var handMode = false
     @State private var showCredits = false
     @State private var showPetSettings = false
     @State private var editedName = ""
@@ -1732,20 +1759,6 @@ struct DemoView: View {
                     .accessibilityAction { pet.throwBall() }
                     }
                     }
-                    .padding(.horizontal, 12)
-                    .frame(width: geometry.size.width)
-                    Button {
-                        handMode.toggle()
-                        pet.setHandEnabled(handMode)
-                    } label: {
-                        Label(pet.handStatus, systemImage: "hand.raised.fill")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1).minimumScaleFactor(0.7)
-                            .foregroundStyle(handMode ? .green : .white)
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
-                    }
-                    .accessibilityLabel(handMode ? "关闭手势互动" : "开启手势互动")
                     .padding(.horizontal, 12)
                     .frame(width: geometry.size.width)
                     VStack(alignment: .leading, spacing: 5) {
@@ -1892,11 +1905,7 @@ struct DemoView: View {
                             ballMode = $0
                             pet.setFetchEnabled($0)
                         }))
-                        Toggle("摸头与握手", isOn: Binding(get: { handMode }, set: {
-                            handMode = $0
-                            pet.setHandEnabled($0)
-                        }))
-                        Text("独立开启或关闭互动功能。关闭扔球会停止场景物理模拟；关闭手势会停止相机图像的手部识别；关闭陪伴会停止自主行为。")
+                        Text("关闭扔球会结束捡球游戏，关闭陪伴会停止自主行为。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Section("开发者") {
@@ -1964,7 +1973,10 @@ struct DemoView: View {
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showCredits = false } } }
             }
         }
-        .onAppear { pet.configurePetName(petName); pet.setCompanionEnabled(companionMode); pet.setFetchEnabled(ballMode); pet.setHandEnabled(handMode); pet.setCompanionSessionActive(scenePhase == .active); startVoiceIfNeeded() }
+        .onAppear { pet.configurePetName(petName); pet.setCompanionEnabled(companionMode); pet.setFetchEnabled(ballMode); pet.setCompanionSessionActive(scenePhase == .active); startVoiceIfNeeded() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            pet.trimModelCache()
+        }
         .onChange(of: pet.placed) { placed in
             if placed { startVoiceIfNeeded() } else { voice.stop() }
         }

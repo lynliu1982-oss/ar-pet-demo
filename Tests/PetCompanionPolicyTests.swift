@@ -20,6 +20,8 @@ import Foundation
             }
             precondition(grid.free.contains(NavCell(goal)) && grid.route(from: .zero, to: .point(goal)) != nil)
             precondition(navDistance(goal, NavPoint(0,1)) >= 0.65)
+            precondition(grid.clear(.zero,goal))
+            precondition((0.65...1.65).contains(navDistance(.zero,goal)))
         }
         precondition(CompanionPolicy.destination(grid: NavGrid(NavSurvey()), from: .zero, owner: .zero) == nil)
         print("Companion policy assertions passed")

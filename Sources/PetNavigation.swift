@@ -187,15 +187,22 @@ struct NavGrid {
             free.contains(NavCell(p)) && traverse(p,owner) { !solid.contains($0) }
     }
 
-    func route(from start: NavPoint, to goal: NavGoal) -> [NavPoint]? {
+    func route(from start: NavPoint, to goal: NavGoal, pickup: ClosedRange<Float>? = nil) -> [NavPoint]? {
         let origin = NavCell(start), target = goal.position, end = NavCell(target)
         guard free.contains(origin) else { return nil }
         if !goal.isOwner {
             guard free.contains(end) else { return nil }
-            if clear(start,target) { return [start,target] }
+            if pickup == nil && clear(start,target) { return [start,target] }
+            if let pickup, pickup.contains(navDistance(start,target)), clear(start,target) { return [start,start] }
         } else if canGreet(start,target) { return [start,start] }
 
+        // One A* search considers every reachable stance on the pickup ring.
+        func reached(_ cell: NavCell) -> Bool {
+            if let pickup { return pickup.contains(navDistance(cell.center,target)) && clear(cell.center,target) }
+            return goal.isOwner ? canGreet(cell.center,target) : cell == end
+        }
         func estimate(_ cell: NavCell) -> Float {
+            if let pickup { return max(0,navDistance(cell.center,target) - pickup.upperBound) }
             if goal.isOwner { return max(0,navDistance(cell.center,target) - NavPolicy.farOwner) }
             return navDistance(cell.center,end.center)
         }
@@ -207,8 +214,8 @@ struct NavGrid {
             if Task.isCancelled { return nil }
             let current = node.cell
             guard costs[current] == node.cost else { continue }
-            if goal.isOwner ? canGreet(current.center,target) : current == end {
-                var raw = [goal.isOwner ? current.center : target]
+            if reached(current) {
+                var raw = [(goal.isOwner || pickup != nil) ? current.center : target]
                 var p = current
                 while let previous = via[p] {
                     raw.append(p.center)

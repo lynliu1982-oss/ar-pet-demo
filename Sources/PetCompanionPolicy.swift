@@ -41,16 +41,22 @@ enum CompanionPolicy {
 
     static func destination(grid: NavGrid, from dog: NavPoint, owner: NavPoint) -> NavPoint? {
         guard grid.free.contains(NavCell(dog)) else { return nil }
-        let candidates = grid.free.filter {
-            let distance = navDistance($0.center, dog)
-            return distance >= 0.65 && distance <= 1.65 && navDistance($0.center, owner) >= 0.65
-        }.shuffled().prefix(8)
-        for candidate in candidates {
+        // Autonomous strolling is optional. Pick a nearby visible cell without
+        // sorting the entire scan or running multiple exploratory searches.
+        let center = NavCell(dog)
+        let n = Int(ceil(1.65 / NavPolicy.pitch)) + 1
+        let width = n * 2 + 1
+        let count = width * width
+        let first = Int.random(in: 0..<count)
+        // width is odd so a power-of-two stride visits every cell exactly once.
+        for i in 0..<count {
             if Task.isCancelled { return nil }
-            guard let route = grid.route(from: dog, to: .point(candidate.center)),
-                  grid.valid(from: dog, via: Array(route.dropFirst())) else { continue }
-            let length = zip(route, route.dropFirst()).reduce(Float(0)) { $0 + navDistance($1.0, $1.1) }
-            if length <= 3 { return candidate.center }
+            let index = (first + i * 128) % count
+            let cell = center.offset(index % width - n, index / width - n)
+            let p = cell.center
+            guard grid.free.contains(cell), (0.65...1.65).contains(navDistance(p,dog)),
+                  navDistance(p,owner) >= 0.65, grid.clear(dog,p) else { continue }
+            return p
         }
         return nil
     }

@@ -10,15 +10,7 @@ enum FetchPolicy {
     }
     static func pickup(grid: NavGrid, from dog: NavPoint, ball: NavPoint) -> NavPoint? {
         guard grid.free.contains(NavCell(ball)) else { return nil }
-        let options = grid.free.filter {
-            let d = navDistance($0.center, ball)
-            return d >= 0.30 && d <= 0.52 && grid.clear($0.center, ball)
-        }.sorted { navDistance($0.center,dog) < navDistance($1.center,dog) }.prefix(12)
-        for option in options {
-            if Task.isCancelled { return nil }
-            if grid.route(from: dog, to: .point(option.center)) != nil { return option.center }
-        }
-        return nil
+        return grid.route(from: dog, to: .point(ball), pickup: 0.30...0.52)?.last
     }
 }
 
