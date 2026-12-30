@@ -1492,10 +1492,6 @@ extension PetScene {
         else { config.frameSemantics.remove(.sceneDepth) }
     }
 
-    func setDebugEnabled(_ enabled: Bool) {
-        options.debug = enabled && navigationEnabled
-    }
-
     func setNavigationEnabled(_ enabled: Bool) {
         guard enabled != navigationEnabled else { return }
         if !enabled {
@@ -1835,9 +1831,6 @@ struct DemoView: View {
         GeometryReader { geometry in
         ZStack(alignment: .top) {
             ARCameraView(pet: pet).ignoresSafeArea()
-                .overlay(alignment: .leading) {
-                    if pet.navigationDebug { NavDebugView(state: pet.navigationOverlay) }
-                }
             VStack(spacing: 12) {
 
                 HStack(spacing: 7) {
