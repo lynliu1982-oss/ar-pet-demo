@@ -59,7 +59,24 @@ struct CommandModelTests {
         expect(PetCommandRouter.resolve(.library(.sleep), profile: cat) == nil, "unvalidated cat excluded")
         expect(p.parse("豆豆站好一点", name: "豆豆") == .stand, "stand natural wording")
         expect(p.parse("别走了", name: "豆豆") == .stop, "stop synonym")
-        print("49 command-routing assertions passed")
+        // Full-utterance semantic slices, not loose keyword matching.
+        expect(p.parse("我想让你跳起来", name: "豆豆") == .perform(.jump), "spoken request wrapper")
+        expect(p.parse("我想让豆豆跳一下", name: "豆豆") == .perform(.jump), "name inside request")
+        expect(p.parse("豆豆，你能不能坐下", name: "豆豆") == .sit, "question as request")
+        expect(p.parse("豆豆，能不能帮我趴下给我看看", name: "豆豆") == .perform(.lieDown), "prefix and suffix")
+        expect(p.parse("我想请你过来", name: "豆豆") == .come, "polite request")
+        expect(p.parse("Buddy, I want you to jump for me", name: "Buddy") == .perform(.jump), "English request")
+        expect(p.parse("豆豆，我想让你不要跳", name: "豆豆") == nil, "negative wrapped action")
+        expect(p.parse("我想让你别跳", name: "豆豆") == nil, "negative not stripped")
+        expect(p.parse("我想让你跳起来然后坐下", name: "豆豆") == nil, "no ambiguous sequence")
+        expect(p.parse("我想让你跳起来坐下", name: "豆豆") == nil, "different actions rejected")
+        expect(p.parse("我昨天看到狗跳起来", name: "豆豆") == nil, "ordinary narrative")
+        expect(p.parse("豆豆我想让你", name: "豆豆") == nil, "incomplete request")
+        expect(p.parse("我想跳起来", name: "豆豆") == nil, "self-directed phrase")
+        expect(p.parse("我想让你不要走", name: "豆豆") == .stop, "explicit stop preserved")
+        expect(p.parse("我想让你原版跳跃", name: "豆豆") == .library(.jump), "specific animation preserved")
+        expect(!p.validName("能不能"), "new reserved request wording")
+        print("Command-routing and semantic slice assertions passed")
     }
 
     static func expect(_ condition: @autoclosure () -> Bool, _ label: String) {
