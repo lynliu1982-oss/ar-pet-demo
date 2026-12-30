@@ -16,7 +16,8 @@ struct ComparisonOptions: Codable, Equatable {
     static func read(_ defaults: UserDefaults = .standard) -> Self {
         guard let data = defaults.data(forKey: key),
               var result = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
-        if !result.navigation { result.debug = false }
+        // Retire the visual map, including persisted settings from previous builds.
+        result.debug = false
         if result.pauseBank { result.fetch = false }
         return result
     }
