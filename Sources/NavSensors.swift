@@ -7,16 +7,17 @@ import simd
 // by one worker. Never enqueue an ARFrame, the captured image or a RealityKit entity.
 struct NavSnapshot: @unchecked Sendable {
     let anchors: [ARAnchor]
-    let depth: ARDepthData
+    let depth: ARDepthData?
     let transform: simd_float4x4
     let intrinsics: simd_float3x3
     let imageSize: CGSize
     let timestamp: TimeInterval
     let ground: Float
 
-    init?(_ frame: ARFrame, ground: Float) {
-        guard case .normal = frame.camera.trackingState, let depth = frame.sceneDepth else { return nil }
-        self.depth = depth
+    init?(_ frame: ARFrame, ground: Float, allowUnknown: Bool = false) {
+        guard case .normal = frame.camera.trackingState else { return nil }
+        guard allowUnknown || frame.sceneDepth != nil else { return nil }
+        self.depth = frame.sceneDepth
         self.anchors = frame.anchors
         transform = frame.camera.transform
         intrinsics = frame.camera.intrinsics
@@ -61,7 +62,7 @@ actor NavMapper {
     }
 
     func review(_ snapshot: NavSnapshot, from start: NavPoint, via path: [NavPoint],
-                to goal: NavGoal, debug: Bool) -> NavReview? {
+                to goal: NavGoal, debug: Bool, allowUnknown: Bool = false) -> NavReview? {
         guard !Task.isCancelled else { return nil }
         if level != snapshot.ground || snapshot.timestamp - lastTime > 1 {
             tiles.removeAll()
@@ -88,9 +89,12 @@ actor NavMapper {
             }
         }
         tiles = active
-        guard !active.isEmpty, !Task.isCancelled, let samples = project(snapshot) else { return nil }
+        guard !Task.isCancelled else { return nil }
+        let samples = project(snapshot)
+        guard allowUnknown || (!active.isEmpty && samples != nil) else { return nil }
         if snapshot.timestamp > lastTime {
-            recent.observe(blocked: samples.blocked, floor: samples.floor)
+            // A missing depth image does not clear a previously detected obstacle.
+            if let samples { recent.observe(blocked: samples.blocked, floor: samples.floor) }
             lastTime = snapshot.timestamp
         }
         survey.blocked.formUnion(recent.blocked)
@@ -186,8 +190,9 @@ actor NavMapper {
     }
 
     private func project(_ snapshot: NavSnapshot) -> NavSurvey? {
-        let map = snapshot.depth.depthMap
-        guard let confidence = snapshot.depth.confidenceMap,
+        guard let depthData = snapshot.depth else { return nil }
+        let map = depthData.depthMap
+        guard let confidence = depthData.confidenceMap,
               CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32,
               CVPixelBufferLockBaseAddress(map,.readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(map,.readOnly) }
