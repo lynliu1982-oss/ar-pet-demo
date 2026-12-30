@@ -42,8 +42,10 @@ import Foundation
         }
         check(P(0,2),owner:false,yaw:0,distance:1.85)
         check(P(0,2),owner:true,yaw:0,distance:1.35)
-        check(P(7,0),owner:false,yaw:.pi/2,distance:3)
-        check(P(-7,0),owner:true,yaw: -.pi/2,distance:5)
+        check(P(7,0),owner:false,yaw:.pi/2,distance:6.85)
+        check(P(-7,0),owner:true,yaw: -.pi/2,distance:6.35)
+        check(P(0,20),owner:false,yaw:0,distance:19.85)
+        check(P(0,20),owner:true,yaw:0,distance:19.35)
         precondition(ClassicMove.resolve(from:.zero,to:P(0,0.15),owner:false) == .stay)
         precondition(ClassicMove.resolve(from:.zero,to:P(0,0.65),owner:true) == .lookUp)
         precondition(ClassicMove.resolve(from:.zero,to:P(.nan,0),owner:true) == .stay)
