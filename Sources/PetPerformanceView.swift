@@ -114,24 +114,44 @@ struct PetPerformanceView: View {
 
     var body: some View {
         let work = pet.workload
+        let sample = pet.timing
         NavigationStack {
             List {
                 Section {
+                    HStack {
+                        Label(pet.isClassic ? "8 号经典模式" : "功能对照测试",
+                              systemImage: pet.isClassic ? "checkmark.circle.fill" : "slider.horizontal.3")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(pet.isClassic ? Color.green : Color.primary)
+                        Spacer()
+                        Button("全部关闭") { pet.disableExtras() }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("关闭全部开关，恢复 8 号经典模式")
+                    }
                     HStack(spacing: 8) {
                         reading("App CPU", monitor.cpu)
                         reading("内存占用", monitor.memory)
                         reading("场景更新", monitor.rate)
                     }
-                    Text("模型缓存 \(pet.cachedModels) 个 · 最近加载 \(ms(work.modelMS))")
+                    HStack(spacing: 8) {
+                        reading("观测时间", String(format: "%.0f 秒",sample.seconds))
+                        reading("最长间隔", sample.seconds > 0 ? ms(sample.longest * 1000) : "—")
+                        reading("超过 100 ms", "\(sample.stalls) 次")
+                    }
+                    HStack {
+                        Text("模型缓存 \(pet.cachedModels) 个 · 最近加载 \(ms(work.modelMS))")
                         .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("重新计时") { pet.restartTiming() }.buttonStyle(.borderless).font(.caption)
+                    }
                 } footer: {
-                    Text("每秒更新。CPU 100% 代表占满一个核心。各项显示最近一次实际耗时，— 表示暂无样本。")
+                    Text("切换开关会重新计时。收起面板后仍记录场景更新间隔。CPU 100% 表示一个核心。")
                 }
                 Section {
-                    feature("自动寻路","point.topleft.down.curvedto.point.bottomright.up",.cyan,
+                    feature("智能绕障寻路","point.topleft.down.curvedto.point.bottomright.up",.cyan,
                             pet.navigationEnabled,pet.setNavigationEnabled,pet.navigationEnabled ?
                             (pet.hasNavigationHardware ? "地图 \(ms(work.scanMS)) · 规划 \(ms(work.planMS))\n\(work.cells) 个可走格 · 已规划 \(work.plans) 次" : "本设备不支持 LiDAR 寻路")
-                            : "已关闭深度寻路，保留摇杆")
+                            : "普通行走，支持点地面和喊“过来”")
                     feature("自主陪伴","heart.fill",.pink,pet.companionEnabled,pet.setCompanionEnabled,
                             pet.companionEnabled ? "\(pet.companionActivity.isEmpty ? "待机" : pet.companionActivity) · 决策 \(work.decisions) 次\n最近选择 \(ms(work.decisionMS))" :
                                 "暂停自主动作，保留坐下和趴下")
@@ -140,16 +160,15 @@ struct PetPerformanceView: View {
                                 "物理模拟\(work.physics ? "运行中" : "已停") · 抛球 \(work.throwsCount) 次\n最近选点 \(ms(work.fetchMS))" : "已关闭，停止球体物理模拟") :
                                 pet.ballRequirement)
                         .disabled(!pet.ballAvailable)
-                    feature("动作库 · 20 段","figure.walk",.mint,pet.bankEnabled,pet.setBankEnabled,
-                            pet.bankEnabled ? "已缓存 \(PetMotionBank.cachedCount) 段 · 最近准备 \(ms(PetMotionBank.lastMS))" :
-                                "已关闭动作库，保留基础动作")
+                    feature("暂停动作库","pause.circle.fill",.mint,!pet.bankEnabled,pet.setBankPaused,
+                            pet.bankEnabled ? "8 号自带 20 段 · 缓存 \(PetMotionBank.cachedCount) 段\n最近准备 \(ms(PetMotionBank.lastMS))" :
+                                "动作库和捡球已暂停，保留基础动作")
                     feature("寻路调试地图","map.fill",.purple,pet.navigationDebug,pet.setDebugEnabled,
                             pet.navigationEnabled ? (pet.navigationDebug ? "最近障碍 \(pet.obstacleCells) 格" : "显示障碍、目标和路线") : "需要开启自动寻路")
                         .disabled(!pet.navigationEnabled)
                 } footer: {
-                    Text("关闭寻路或动作库将暂停捡球。此前的捡球偏好会保留。设置自动保存。")
+                    Text("捡球可单独测试，会使用深度和路线计算。调试地图需要先开启智能绕障。设置自动保存。")
                 }
-                Button("全部关闭，保留基础操作") { pet.disableExtras() }
             }
             .navigationTitle("功能与性能")
             .navigationBarTitleDisplayMode(.inline)
