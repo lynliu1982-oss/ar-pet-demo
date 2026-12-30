@@ -163,11 +163,8 @@ struct PetPerformanceView: View {
                     feature("暂停动作库","pause.circle.fill",.mint,!pet.bankEnabled,pet.setBankPaused,
                             pet.bankEnabled ? "8 号自带 20 段 · 缓存 \(PetMotionBank.cachedCount) 段\n最近准备 \(ms(PetMotionBank.lastMS))" :
                                 "动作库和捡球已暂停，保留基础动作")
-                    feature("寻路调试地图","map.fill",.purple,pet.navigationDebug,pet.setDebugEnabled,
-                            pet.navigationEnabled ? (pet.navigationDebug ? "最近障碍 \(pet.obstacleCells) 格" : "显示障碍、目标和路线") : "需要开启自动寻路")
-                        .disabled(!pet.navigationEnabled)
                 } footer: {
-                    Text("捡球可单独测试，会使用深度和路线计算。调试地图需要先开启智能绕障。设置自动保存。")
+                    Text("捡球可单独测试，会使用深度和路线计算。关闭智能绕障仍可点地面和喊“过来”。设置自动保存。")
                 }
             }
             .navigationTitle("功能与性能")
