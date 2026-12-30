@@ -201,7 +201,7 @@ enum PetCommandRouter {
 // must be completely accounted for (including optional polite words), so a
 // conversation mentioning a command or a negated command is not blindly acted on.
 enum LocalPetCommandParser {
-    private enum Token { case name, filler, intent(PetIntent) }
+    private enum Token { case name, filler, requestPrefix, requestSuffix, intent(PetIntent) }
     private static let commands: [(String, PetIntent)] = [
         ("到我这里来", .come), ("快来我这里", .come), ("来我这里", .come), ("到我身边", .come), ("到我脚下", .come), ("到我旁边", .come), ("来我身边", .come), ("走过来", .come), ("快过来", .come), ("过来吧", .come), ("到我这里", .come),
         ("过来", .come), ("来这里", .come), ("回来", .come), ("come here", .come), ("come to me", .come), ("come over", .come), ("come to my feet", .come), ("come", .come),
@@ -530,7 +530,38 @@ enum LocalPetCommandParser {
     ]
     private static var allCommands: [(String, PetIntent)] { commands + extendedCommands }
     private static let fillers = ["请你", "麻烦你", "给我", "快点", "现在", "一下子", "一下", "好不好", "好吗", "请", "你", "吧", "呀", "啊", "喂", "please", "now", "can you", "could you", "hey", "okay", "good boy"]
-    static var contextualVocabulary: [String] { allCommands.map { $0.0 } }
+    // Only known request wrappers may be removed. Unrelated speech and
+    // negative modifiers are deliberately not discarded as arbitrary noise.
+    private static let requestPrefixes = [
+        "我想让你", "我想让", "我希望你", "我想请你", "我想请", "我想看你",
+        "我想看看你", "我想叫你", "你能不能", "你可不可以", "你可以不可以",
+        "你能否", "你可以", "你能", "能不能", "可不可以", "可以不可以",
+        "能否", "能不能请你", "可以请你", "能不能帮我", "可以帮我",
+        "请你帮我", "帮我", "麻烦帮我", "让我看看你",
+        "i want you to", "i'd like you to", "would you", "would you please",
+        "can you please", "could you please", "could you help me"
+    ]
+    private static let requestSuffixes = [
+        "给我看看", "让我看看", "给我看", "行不行", "可以吗", "行吗",
+        "能吗", "好不好呀", "好不好啊", "好不好嘛",
+        "for me", "if you can"
+    ]
+    // Pre-normalize once instead of rebuilding the multilingual command
+    // dictionary on every completed utterance.
+    private static let baseLexicon: [(String, Token)] = {
+        var entries: [(String, Token)] = allCommands.map { (normalized($0.0), .intent($0.1)) }
+        entries.append(contentsOf: fillers.map { (normalized($0), .filler) })
+        entries.append(contentsOf: requestPrefixes.map { (normalized($0), .requestPrefix) })
+        entries.append(contentsOf: requestSuffixes.map { (normalized($0), .requestSuffix) })
+        return entries
+    }()
+    private static let reservedNames = Set(baseLexicon.map { $0.0 })
+    static var contextualVocabulary: [String] {
+        // Warm the rule table before recognition; keep acoustic bias focused
+        // on actions rather than injecting conversational filler phrases.
+        _ = baseLexicon
+        return allCommands.map { $0.0 }
+    }
     static func normalized(_ input: String) -> String {
         let base = input.precomposedStringWithCanonicalMapping.lowercased()
             .applyingTransform(StringTransform(rawValue: "Traditional-Simplified"), reverse: false) ?? input.lowercased()
@@ -538,18 +569,18 @@ enum LocalPetCommandParser {
     }
     static func validName(_ name: String) -> Bool {
         let n = normalized(name)
-        return !n.isEmpty && n.count <= 24 && !allCommands.contains { normalized($0.0) == n } && !fillers.contains { normalized($0) == n }
+        return !n.isEmpty && n.count <= 24 && !reservedNames.contains(n)
     }
     static func parse(_ utterance: String, name: String) -> PetIntent? {
         var remainder = normalized(utterance)
         guard !remainder.isEmpty else { return nil }
         // Explicit prohibitions are not a command to perform the prohibited action.
         if ["不要", "不许", "别去", "别跳", "别叫", "donot", "dont", "not"].contains(where: { remainder.hasPrefix($0) }), !["不要动", "不要走"].contains(remainder) { return nil }
-        var lexicon = allCommands.map { (normalized($0.0), Token.intent($0.1)) }
+        var lexicon = baseLexicon
         if validName(name) { lexicon.append((normalized(name), .name)) }
-        lexicon += fillers.map { (normalized($0), .filler) }
         lexicon.sort { $0.0.count > $1.0.count }
         var saidName = false
+        var sawRequestWrapper = false
         var concrete: [PetIntent] = []
         while !remainder.isEmpty {
             guard let (word, token) = lexicon.first(where: { !$0.0.isEmpty && remainder.hasPrefix($0.0) }) else { return nil }
@@ -557,6 +588,11 @@ enum LocalPetCommandParser {
             switch token {
             case .name: saidName = true
             case .filler: break
+            case .requestPrefix:
+                guard concrete.isEmpty else { return nil }
+                sawRequestWrapper = true
+            case .requestSuffix:
+                guard !concrete.isEmpty else { return nil }
             case .intent(let intent): concrete.append(intent)
             }
         }
@@ -564,6 +600,8 @@ enum LocalPetCommandParser {
         let strong = concrete.filter { $0 != .attention }
         // If the user said two different tricks at once, don't guess the sequence.
         if let item = strong.first { return strong.allSatisfy { $0 == item } ? item : nil }
+        // A request preamble without an actual verb is not a name summon.
+        if sawRequestWrapper && concrete.isEmpty { return nil }
         return saidName || concrete.contains(.attention) ? .attention : nil
     }
 }
