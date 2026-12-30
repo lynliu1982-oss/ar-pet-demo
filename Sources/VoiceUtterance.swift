@@ -22,6 +22,7 @@ struct VoiceUtterance {
 
     var text: String { parts.sorted { $0.begin < $1.begin }.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines) }
     var isEmpty: Bool { text.isEmpty }
+    var isFinal: Bool { !parts.isEmpty && parts.allSatisfy(\.final) }
     private static func overlap(_ a: VoiceFragment, _ b: VoiceFragment) -> Bool {
         min(a.end,b.end) - max(a.begin,b.begin) > 0.015 || abs(a.begin-b.begin) < 0.025
     }
@@ -109,8 +110,18 @@ struct VoiceEndpoint {
     private(set) var lastRevision = -Double.infinity
     mutating func speech(at time: Double) { if time.isFinite { lastSpeech = max(lastSpeech,time) } }
     mutating func revision(at time: Double) { if time.isFinite { lastRevision = max(lastRevision,time) } }
-    func ready(at time: Double) -> Bool {
-        lastRevision.isFinite && time - max(lastSpeech,lastRevision) >= 1.05
+    // Silence and transcript settling are separate timers. Do not restart the
+    // entire silence window when a late ASR revision arrives.
+    static let silence: Double = 0.68
+    static let nameSilence: Double = 0.95
+    static let revisionSettle: Double = 0.18
+    func ready(at time: Double, nameOnly: Bool = false) -> Bool {
+        guard lastRevision.isFinite else { return false }
+        let quiet = nameOnly ? Self.nameSilence : Self.silence
+        // When the energy probe has no usable activity, use conservative
+        // text-revision timing rather than assuming silence.
+        if !lastSpeech.isFinite { return time - lastRevision >= quiet }
+        return time - lastSpeech >= quiet && time - lastRevision >= Self.revisionSettle
     }
     mutating func reset() { self = Self() }
 }
