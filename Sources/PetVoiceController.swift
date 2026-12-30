@@ -14,17 +14,43 @@ private enum VoiceCaptureError: LocalizedError {
     }
 }
 
-private struct VoiceFragment {
-    let text: String
-    let final: Bool
-    let begin: Double
-    let end: Double
+// Tap-local, low-cost audio activity hint. It never gates or drops audio
+// before Apple transcribes it. Realtime callback only samples a few PCM values.
+private final class VoiceLevelProbe: @unchecked Sendable {
+    private var floor: Float = 0.003
+    private var lastReport = -Double.infinity
+    func speechTime(_ buffer: AVAudioPCMBuffer) -> Double? {
+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return nil }
+        let n = Int(buffer.frameLength)
+        let step = max(1,n / 96)
+        var sum: Float = 0
+        var count = 0
+        for index in stride(from:0,to:n,by:step) {
+            let sample = channel[index]
+            sum += sample * sample
+            count += 1
+        }
+        let rms = sqrt(sum / Float(max(1,count)))
+        guard rms.isFinite else { return nil }
+        let threshold = max(0.007,floor*2.8)
+        // Adapt slowly to steady background and rapidly to quiet, without
+        // treating normal speech bursts as a new noise floor.
+        let rate: Float = rms < threshold ? 0.05 : 0.001
+        floor = min(0.08,max(0.001,floor + rate*(rms-floor)))
+        guard rms > threshold else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastReport >= 0.08 else { return nil }
+        lastReport = now
+        return now
+    }
 }
 
 @MainActor
 private protocol OnDeviceVoiceCapture: AnyObject {
-    func start(locale: Locale, words: [String], onResult: @escaping @MainActor (VoiceFragment) -> Void,
+    func start(locale: Locale, words: [String], onResult: @escaping @MainActor (VoiceUpdate) -> Void,
+               onActivity: @escaping @MainActor (Double) -> Void,
                onFailure: @escaping @MainActor (Error) -> Void) async throws
+    func finalizePending() async throws
     func stop()
 }
 
@@ -39,22 +65,23 @@ private final class AnalyzerVoiceCapture: OnDeviceVoiceCapture {
     private var stopped = false
 
     func start(locale: Locale, words: [String],
-               onResult: @escaping @MainActor (VoiceFragment) -> Void,
+               onResult: @escaping @MainActor (VoiceUpdate) -> Void,
+               onActivity: @escaping @MainActor (Double) -> Void,
                onFailure: @escaping @MainActor (Error) -> Void) async throws {
         stopped = false
         // Latest local model, with Apple's local dictation model as the hardware/locale fallback.
         if SpeechTranscriber.isAvailable,
            let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
             let module = SpeechTranscriber(locale: supported, preset: .timeIndexedProgressiveTranscription)
-            try await prepare(modules: [module], words: words)
+            try await prepare(modules: [module], words: words, onActivity: onActivity)
             try Task.checkCancellation()
             resultTask = Task { @MainActor [weak self] in
                 do {
                     for try await result in module.results {
                         guard let self, !self.stopped, !Task.isCancelled else { return }
-                        onResult(VoiceFragment(text: String(result.text.characters), final: result.isFinal,
+                        onResult(VoiceUpdate(fragments: [VoiceFragment(text: String(result.text.characters), final: result.isFinal,
                                                 begin: CMTimeGetSeconds(result.range.start),
-                                                end: CMTimeGetSeconds(CMTimeRangeGetEnd(result.range))))
+                                                end: CMTimeGetSeconds(CMTimeRangeGetEnd(result.range)))], cumulative: false))
                     }
                 } catch {
                     if let self, !self.stopped, !Task.isCancelled { onFailure(error) }
@@ -62,15 +89,15 @@ private final class AnalyzerVoiceCapture: OnDeviceVoiceCapture {
             }
         } else if let supported = await DictationTranscriber.supportedLocale(equivalentTo: locale) {
             let module = DictationTranscriber(locale: supported, preset: .progressiveShortDictation)
-            try await prepare(modules: [module], words: words)
+            try await prepare(modules: [module], words: words, onActivity: onActivity)
             try Task.checkCancellation()
             resultTask = Task { @MainActor [weak self] in
                 do {
                     for try await result in module.results {
                         guard let self, !self.stopped, !Task.isCancelled else { return }
-                        onResult(VoiceFragment(text: String(result.text.characters), final: result.isFinal,
+                        onResult(VoiceUpdate(fragments: [VoiceFragment(text: String(result.text.characters), final: result.isFinal,
                                                 begin: CMTimeGetSeconds(result.range.start),
-                                                end: CMTimeGetSeconds(CMTimeRangeGetEnd(result.range))))
+                                                end: CMTimeGetSeconds(CMTimeRangeGetEnd(result.range)))], cumulative: false))
                     }
                 } catch {
                     if let self, !self.stopped, !Task.isCancelled { onFailure(error) }
@@ -81,7 +108,8 @@ private final class AnalyzerVoiceCapture: OnDeviceVoiceCapture {
         }
     }
 
-    private func prepare(modules: [any SpeechModule], words: [String]) async throws {
+    private func prepare(modules: [any SpeechModule], words: [String],
+                         onActivity: @escaping @MainActor (Double) -> Void) async throws {
         if let request = try await AssetInventory.assetInstallationRequest(supporting: modules) {
             try await request.downloadAndInstall()
         }
@@ -114,7 +142,9 @@ private final class AnalyzerVoiceCapture: OnDeviceVoiceCapture {
         guard !stopped else { throw CancellationError() }
         // The system tap buffer is reused; enqueue a separate converted PCM buffer.
         let multiplier = targetFormat.sampleRate / sourceFormat.sampleRate
+        let activity = VoiceLevelProbe()
         node.installTap(onBus: 0, bufferSize: 1024, format: sourceFormat) { buffer, _ in
+            if let time = activity.speechTime(buffer) { Task { @MainActor in onActivity(time) } }
             let size = AVAudioFrameCount(ceil(Double(buffer.frameLength) * multiplier)) + 32
             guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: size) else { return }
             var supplied = false
@@ -134,6 +164,10 @@ private final class AnalyzerVoiceCapture: OnDeviceVoiceCapture {
         tapInstalled = true
         engine.prepare()
         try engine.start()
+    }
+
+    func finalizePending() async throws {
+        if let analyzer { try await analyzer.finalize(through:nil) }
     }
 
     func stop() {
@@ -165,7 +199,8 @@ private final class LegacyLocalVoiceCapture: OnDeviceVoiceCapture {
     private var tapInstalled = false
 
     func start(locale: Locale, words: [String],
-               onResult: @escaping @MainActor (VoiceFragment) -> Void,
+               onResult: @escaping @MainActor (VoiceUpdate) -> Void,
+               onActivity: @escaping @MainActor (Double) -> Void,
                onFailure: @escaping @MainActor (Error) -> Void) async throws {
         let authorized = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in continuation.resume(returning: status == .authorized) }
@@ -187,15 +222,20 @@ private final class LegacyLocalVoiceCapture: OnDeviceVoiceCapture {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw VoiceCaptureError.invalidFormat }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
+        let activity = VoiceLevelProbe()
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+            if let time = activity.speechTime(buffer) { Task { @MainActor in onActivity(time) } }
+        }
         tapInstalled = true
         task = recognizer.recognitionTask(with: request) { result, error in
             Task { @MainActor in
                 if let result {
-                    let segments = result.bestTranscription.segments
-                    let end = segments.last.map { $0.timestamp + $0.duration } ?? 0
-                    onResult(VoiceFragment(text: result.bestTranscription.formattedString, final: result.isFinal,
-                                            begin: 0, end: end))
+                    let fragments = result.bestTranscription.segments.map { segment in
+                        VoiceFragment(text: segment.substring, final: result.isFinal,
+                                      begin: segment.timestamp, end: segment.timestamp + segment.duration)
+                    }
+                    onResult(VoiceUpdate(fragments:fragments,cumulative:true))
                 }
                 if let error { onFailure(error) }
             }
@@ -203,6 +243,9 @@ private final class LegacyLocalVoiceCapture: OnDeviceVoiceCapture {
         engine.prepare()
         try engine.start()
     }
+
+    // Legacy recognition already returns a timestamped cumulative snapshot.
+    func finalizePending() async throws {}
 
     func stop() {
         if tapInstalled {
@@ -228,14 +271,11 @@ final class PetVoiceController: ObservableObject {
     @Published private(set) var status = "语音未开启"
     private var capture: (any OnDeviceVoiceCapture)?
     private var startup: Task<Void, Never>?
-    private var debounce: Task<Void, Never>?
+    private var endpointTask: Task<Void, Never>?
     private var generation = 0
     private var name = ""
-    private var finals: [VoiceFragment] = []
-    private var volatile: VoiceFragment?
-    private var consumedThrough = -1.0
-    private var legacyPrevious = ""
-    private var isLegacy = false
+    private var utterance = VoiceUtterance()
+    private var endpoint = VoiceEndpoint()
     private var output: ((PetIntent) -> String)?
 
     func start(name: String, locale: Locale, onIntent: @escaping (PetIntent) -> String) {
@@ -247,7 +287,7 @@ final class PetVoiceController: ObservableObject {
         transcript = ""
         recognizedCommand = "等待识别"
         routedCommand = "—"
-        finals = []; volatile = nil; consumedThrough = -1; legacyPrevious = ""
+        utterance = VoiceUtterance(); endpoint.reset()
         starting = true
         status = "准备本地语音模型…"
         startup = Task { @MainActor [weak self] in
@@ -264,10 +304,8 @@ final class PetVoiceController: ObservableObject {
             do {
                 let capture: any OnDeviceVoiceCapture
                 if #available(iOS 26.0, *) {
-                    self.isLegacy = false
                     capture = AnalyzerVoiceCapture()
                 } else {
-                    self.isLegacy = true
                     capture = LegacyLocalVoiceCapture()
                 }
                 self.capture = capture
@@ -275,6 +313,9 @@ final class PetVoiceController: ObservableObject {
                                         onResult: { [weak self] fragment in
                     guard let self, self.generation == token else { return }
                     self.consume(fragment)
+                }, onActivity: { [weak self] time in
+                    guard let self, self.generation == token else { return }
+                    self.endpoint.speech(at:time)
                 }, onFailure: { [weak self] error in
                     guard let self, self.generation == token else { return }
                     self.stop()
@@ -284,6 +325,7 @@ final class PetVoiceController: ObservableObject {
                 self.starting = false
                 self.active = true
                 self.status = "正在聆听 · 本地识别"
+                self.startEndpointMonitor(token:token)
             } catch {
                 guard self.generation == token else { return }
                 self.stop()
@@ -292,53 +334,55 @@ final class PetVoiceController: ObservableObject {
         }
     }
 
-    private func consume(_ fragment: VoiceFragment) {
-        guard active || starting else { return }
-        guard !fragment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if isLegacy {
-            // Legacy callbacks contain the full session transcript; strip the already-handled prefix.
-            let all = fragment.text
-            let fresh = all.hasPrefix(legacyPrevious) ? String(all.dropFirst(legacyPrevious.count)) : all
-            volatile = VoiceFragment(text: fresh, final: fragment.final, begin: 0, end: 0)
-        } else {
-            guard fragment.begin.isFinite, fragment.end.isFinite else { return }
-            guard fragment.end > consumedThrough + 0.02,
-                  fragment.begin >= consumedThrough - 0.05 else { return }
-            if fragment.final {
-                finals.removeAll { abs($0.begin - fragment.begin) < 0.04 }
-                finals.append(fragment)
-                if let current = volatile, abs(current.begin - fragment.begin) < 0.08 { volatile = nil }
-            } else {
-                volatile = fragment
+    private func consume(_ update: VoiceUpdate) {
+        guard active || starting, utterance.accept(update) else { return }
+        guard !utterance.isEmpty else { return }
+        endpoint.revision(at:ProcessInfo.processInfo.systemUptime)
+        transcript = "正在收集整句…"
+        recognizedCommand = "等待说完"
+        routedCommand = "尚未执行"
+    }
+
+    private func startEndpointMonitor(token: Int) {
+        endpointTask?.cancel()
+        endpointTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds:100_000_000)
+                guard let self, !Task.isCancelled, self.generation == token,
+                      self.active, let capture = self.capture else { return }
+                guard !self.utterance.isEmpty,
+                      self.endpoint.ready(at:ProcessInfo.processInfo.systemUptime) else { continue }
+                let lastActivity = self.endpoint.lastSpeech
+                // Ask SpeechAnalyzer to finalize the audio already consumed;
+                // the result stream can still have pending finalized text.
+                do { try await capture.finalizePending() }
+                catch {
+                    guard !Task.isCancelled, self.generation == token else { return }
+                    self.status = "等待本地语音确认"
+                    continue
+                }
+                try? await Task.sleep(nanoseconds:380_000_000)
+                guard !Task.isCancelled, self.generation == token, self.active else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                // Someone spoke again while the analyzer was finishing: keep
+                // everything and wait for the next complete pause instead.
+                guard self.endpoint.lastSpeech <= lastActivity,
+                      now - self.endpoint.lastSpeech >= 1.05,
+                      now - self.endpoint.lastRevision >= 0.30,
+                      let spoken = self.utterance.commit() else { continue }
+                self.endpoint.reset()
+                self.transcript = spoken
+                // Only here may the full utterance be parsed and acted upon.
+                guard let command = LocalPetCommandParser.parse(spoken,name:self.name) else {
+                    self.status = "正在聆听 · 未识别为指令"
+                    self.recognizedCommand = "未匹配"
+                    self.routedCommand = "未执行：不在当前词汇中或语义冲突"
+                    continue
+                }
+                self.status = "正在聆听 · 本地识别"
+                self.recognizedCommand = command.commandTitle
+                self.routedCommand = self.output?(command) ?? "未执行：麦克风已停止"
             }
-        }
-        let ordered = finals.sorted { $0.begin < $1.begin }
-        let spoken = (ordered.map { $0.text } + [volatile?.text ?? ""]).joined(separator: " ")
-        transcript = spoken
-        let proposed = LocalPetCommandParser.parse(spoken, name: name)
-        recognizedCommand = proposed.map { "候选：\($0.commandTitle)" } ?? "解析中…"
-        routedCommand = "等待确认"
-        // Give a name-only recognition longer to gather a following command.
-        // Concrete commands therefore win over a leading name in one phrase.
-        debounce?.cancel()
-        let delay: UInt64 = proposed == .attention ? 950_000_000 : 520_000_000
-        debounce = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: delay)
-            guard let self, !Task.isCancelled, self.active || self.starting else { return }
-            let end = (self.finals.map { $0.end } + [self.volatile?.end ?? -1]).max() ?? -1
-            if self.isLegacy { self.legacyPrevious += self.volatile?.text ?? "" }
-            else { self.consumedThrough = max(self.consumedThrough, end) }
-            self.finals = []
-            self.volatile = nil
-            guard let command = proposed else {
-                self.status = "正在聆听 · 未识别为指令"
-                self.recognizedCommand = "未匹配"
-                self.routedCommand = "未执行：不在当前词汇中或语义冲突"
-                return
-            }
-            self.status = "正在聆听 · 本地识别"
-            self.recognizedCommand = command.commandTitle
-            self.routedCommand = self.output?(command) ?? "未执行：麦克风已停止"
         }
     }
 
@@ -346,8 +390,8 @@ final class PetVoiceController: ObservableObject {
         generation += 1
         startup?.cancel()
         startup = nil
-        debounce?.cancel()
-        debounce = nil
+        endpointTask?.cancel()
+        endpointTask = nil
         capture?.stop()
         capture = nil
         if active || starting {
@@ -356,7 +400,7 @@ final class PetVoiceController: ObservableObject {
         active = false
         starting = false
         output = nil
-        finals = []; volatile = nil
+        utterance = VoiceUtterance(); endpoint.reset()
         status = "语音未开启"
     }
 }
