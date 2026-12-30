@@ -196,7 +196,7 @@ final class PetScene: NSObject, ObservableObject {
             stopCommand(message: navigationHint)
             return
         }
-        let hit = hits.first ?? (placed && navigationEnabled ? nil : view.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first)
+        let hit = hits.first ?? view.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first
         guard let hit else {
             if placed && navigationEnabled { stopCommand(message: "请先扫描地面，再点击已扫描的位置") }
             else { status = "尚未找到地面，请继续缓慢移动手机" }
@@ -527,7 +527,9 @@ final class PetScene: NSObject, ObservableObject {
         var route: (Float, Float)?
         for offset in alternatives {
             let step = offset == 0 ? distance : min(distance, 0.85)
-            if pathClear(from: current, angle: angle + offset, distance: step) {
+            // Long targets are not rejected by a distant unscanned segment;
+            // check the next short segment again during actual movement.
+            if pathClear(from: current, angle: angle + offset, distance: min(step, 0.85)) {
                 route = (angle + offset, step)
                 break
             }
@@ -550,6 +552,12 @@ final class PetScene: NSObject, ObservableObject {
             while remaining > 0.001 {
                 try? await Task.sleep(nanoseconds: 16_666_667)
                 guard !Task.isCancelled, let self else { return }
+                guard let frame = self.view.session.currentFrame,
+                      case .normal = frame.camera.trackingState, self.anchor?.isAnchored == true else {
+                    self.playIdle()
+                    self.status = "定位不稳定 · 已停止移动"
+                    return
+                }
                 let now = CACurrentMediaTime()
                 let dt = Float(min(max(0, now - last), 0.05))
                 let steering = self.steerToward(direction, dt: dt)
@@ -1568,7 +1576,7 @@ private extension PetScene {
             guard await self.ensureStanding(), !Task.isCancelled, self.navigationTicket.accepts(id) else { return }
             self.showRestLoop()
             self.status = "正在检查已扫描地面…"
-            let arrival = await self.follow(destination, id: id)
+            let arrival = await self.follow(destination, id: id, allowUnknown: true)
             guard !Task.isCancelled, self.navigationTicket.accepts(id), self.placed else { return }
             if let arrival, destination.isOwner {
                 self.selected = nil
@@ -1590,9 +1598,9 @@ private extension PetScene {
         return NavPoint(p.x,p.z)
     }
 
-    func navigationSnapshot(_ ground: Float) -> NavSnapshot? {
+    func navigationSnapshot(_ ground: Float, allowUnknown: Bool = false) -> NavSnapshot? {
         guard let frame = view.session.currentFrame else { return nil }
-        return NavSnapshot(frame,ground: ground)
+        return NavSnapshot(frame,ground: ground,allowUnknown: allowUnknown)
     }
 
     func publishNavigation(_ review: NavReview, dog: NavPoint, goal: NavGoal,
@@ -1604,10 +1612,11 @@ private extension PetScene {
 
     // One outstanding review at a time. Only the worker sees AR geometry or
     // performs a search. We stop translating while a replacement route is pending.
-    func follow(_ destination: NavGoal, id: UInt64) async -> TimeInterval? {
+    func follow(_ destination: NavGoal, id: UInt64, allowUnknown: Bool = false) async -> TimeInterval? {
         let ground = mover.position(relativeTo: nil).y
         var goal = destination
         var path = [NavPoint]()
+        var optimistic = false
         var review: NavReview?
         var pending: Task<Void,Never>?
         defer { pending?.cancel() }
@@ -1641,8 +1650,9 @@ private extension PetScene {
                 let ownerMoved = goal.isOwner && (navDistance(owner,goal.position) > 0.24 ||
                     (update.valid && !update.grid.canGreet(path.last ?? dog,owner)))
                 if goal.isOwner && (ownerMoved || path.isEmpty) { goal = .owner(owner) }
-                if path.isEmpty || !update.valid || ownerMoved {
-                    if !path.isEmpty {
+                if path.isEmpty || !update.valid || ownerMoved || optimistic {
+                    let wasOptimistic = optimistic
+                    if !path.isEmpty && !wasOptimistic {
                         reason = ownerMoved ? "主人位置变化" : "新障碍或地面缺失"
                         replans.removeAll { now - $0 > 3 }
                         replans.append(now)
@@ -1652,23 +1662,34 @@ private extension PetScene {
                             return nil
                         }
                     }
-                    gait = NavStride()
-                    if walking { playback?.speed = 0 }
-                    status = "正在规划路径…"
                     let planStart = CACurrentMediaTime()
                     let result = await mapper.plan(update.grid,from: dog,to: goal)
                     guard !Task.isCancelled, navigationTicket.accepts(id), placed else { return nil }
                     workload.planMS = (CACurrentMediaTime() - planStart) * 1000
                     workload.plans += 1
-                    guard let result else {
+                    if let result {
+                        optimistic = false
+                        gait = NavStride()
+                        if walking { playback?.speed = 0 }
+                        path = Array(result.dropFirst())
+                        status = path.count > 1 ? "正在绕开障碍" : (goal.isOwner ? "正在向你走来" : "正在走向目标")
+                    } else if allowUnknown, let waypoint = update.grid.unknownWaypoint(from: dog,to: goal) {
+                        // Do not restart the gait on each scan while in unknown space.
+                        // Every subsequent survey tries the strict planner again.
+                        optimistic = true
+                        if !wasOptimistic {
+                            gait = NavStride()
+                            if walking { playback?.speed = 0 }
+                        }
+                        path = [waypoint]
+                        status = "未扫描区域 · 正在朝目标移动"
+                    } else {
                         status = update.grid.free.contains(NavCell(dog))
                             ? "目标不可达 · 请补扫路线或换个位置"
-                            : "狗狗周围空间不足或未扫全 · 请扫描地面"
+                            : "附近有已识别障碍 · 狗狗停下了"
                         publishNavigation(update,dog: dog,goal: goal,path: [],reason: reason + " · 不可达")
                         return nil
                     }
-                    path = Array(result.dropFirst())
-                    status = path.count > 1 ? "正在绕开障碍" : (goal.isOwner ? "正在向你走来" : "正在走向目标")
                     last = CACurrentMediaTime()
                     publishNavigation(update,dog: dog,goal: goal,path: path,reason: reason)
                     // Re-read tracking, position, and map age after the suspension.
@@ -1677,12 +1698,12 @@ private extension PetScene {
                 publishNavigation(update,dog: dog,goal: goal,path: path,reason: reason)
             }
             if pending == nil && now >= nextScan {
-                guard let frame = navigationSnapshot(ground) else { status = scanHint; return nil }
+                guard let frame = navigationSnapshot(ground, allowUnknown: allowUnknown) else { status = scanHint; return nil }
                 let remaining = path, target = goal, debug = navigationDebug
                 nextScan = now + 0.15
                 pending = Task { @MainActor [weak self, mapper] in
                     let scanStart = CACurrentMediaTime()
-                    let result = await mapper.review(frame,from: dog,via: remaining,to: target,debug: debug)
+                    let result = await mapper.review(frame,from: dog,via: remaining,to: target,debug: debug,allowUnknown: allowUnknown)
                     guard let self, !Task.isCancelled, self.navigationTicket.accepts(id) else { return }
                     self.workload.scanMS = (CACurrentMediaTime() - scanStart) * 1000
                     self.workload.cells = result?.grid.free.count ?? 0
@@ -1699,7 +1720,7 @@ private extension PetScene {
                 guard let point = path.first else { status = "未找到可用路径"; return nil }
                 let distance = navDistance(dog,point)
                 let ownerChanged = goal.isOwner && (navDistance(owner,goal.position) > 0.24 ||
-                    (path.count == 1 && distance < 0.15 && !map.grid.canGreet(point,owner)))
+                    (!optimistic && path.count == 1 && distance < 0.15 && !map.grid.canGreet(point,owner)))
                 if age > 0.28 || ownerChanged {
                     gait = NavStride()
                     if walking { playback?.speed = 0 }
@@ -1723,7 +1744,7 @@ private extension PetScene {
                     let step = gait.step(remaining: distance,yawError: steering.error,delta: dt,cruise: speed)
                     playback?.speed = max(steering.error >= 0.12 ? 0.28 : 0.08,gait.speed / speed)
                     let decision = navigationTicket.advance(id,on: map.grid,age: age,tracking: anchor?.isAnchored == true,
-                                                            from: dog,toward: point,length: step)
+                                                            from: dog,toward: point,length: step,allowUnknown: optimistic)
                     switch decision {
                     case .stop:
                         status = "脚下通路已失效 · 狗狗停下了"
@@ -1732,6 +1753,10 @@ private extension PetScene {
                     case .move(let next):
                         mover.setPosition(SIMD3<Float>(next.x,position.y,next.y),relativeTo: nil)
                         lastProgress = now
+                        // Reaching a known walkable cell triggers a prompt smart-route review.
+                        if optimistic && !map.grid.free.contains(NavCell(dog)) && map.grid.free.contains(NavCell(next)) {
+                            nextScan = now
+                        }
                     }
                 }
             }
