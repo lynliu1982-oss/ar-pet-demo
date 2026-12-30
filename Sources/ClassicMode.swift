@@ -39,7 +39,7 @@ enum ClassicMove: Equatable {
         guard length.isFinite else { return .stay }
         let stop: Float = owner ? 0.65 : 0.15
         guard length > stop else { return owner ? .lookUp : .stay }
-        return .walk(yaw: atan2(d.x,d.y), metres: min(length-stop,owner ? 5 : 3), greet: owner)
+        return .walk(yaw: atan2(d.x,d.y), metres: length-stop, greet: owner)
     }
 }
 
