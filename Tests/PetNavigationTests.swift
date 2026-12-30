@@ -152,6 +152,42 @@ enum PetNavigationTests {
         let obstructed = NavGrid(corner)
         precondition(!obstructed.valid(from: P(0.7,0),via: [end]))
         precondition(obstructed.route(from: P(0.7,0),to: .point(end)) == nil)
+        // Hybrid manual commands may traverse unknown cells, never known solids.
+        let unknown = NavGrid(NavSurvey())
+        let remote = P(-8,0)
+        let target = P(0,0)
+        precondition(unknown.route(from: remote,to: .point(target)) == nil)
+        precondition(unknown.unknownWaypoint(from: remote,to: .point(target)) == target)
+        let greetPoint = unknown.unknownWaypoint(from: remote,to: .owner(target))!
+        precondition(abs(navDistance(greetPoint,target) - NavPolicy.nearOwner) < 0.001)
+        var hybrid = NavTicket()
+        let hybridID = hybrid.begin()
+        precondition(hybrid.advance(hybridID,on: unknown,age: 0.1,tracking: true,
+                                   from: remote,toward: target,length: 0.02) == .stop)
+        guard case .move(let firstStep) = hybrid.advance(hybridID,on: unknown,age: 0.1,tracking: true,
+                                   from: remote,toward: target,length: 0.02,allowUnknown: true) else {
+            preconditionFailure("Manual fallback refused unknown space")
+        }
+        precondition(navDistance(firstStep,remote) <= 0.021)
+        var observedWall = NavSurvey()
+        observedWall.blocked = [NavCell(3,0)]
+        let wall = NavGrid(observedWall,radius: 0)
+        precondition(!wall.clearOfKnownObstacles(P(0.19,0),P(0.23,0)))
+        precondition(hybrid.advance(hybridID,on: wall,age: 0.1,tracking: true,
+                                   from: P(0.19,0),toward: P(1,0),length: 0.04,allowUnknown: true) == .stop)
+        precondition(!NavGrid(observedWall).clearOfKnownObstacles(P(0,0.2),P(0.01,0.2)))
+        precondition(hybrid.advance(hybridID,on: unknown,age: 0.4,tracking: true,
+                                   from: remote,toward: target,length: 0.02,allowUnknown: true) == .wait)
+        precondition(hybrid.advance(hybridID,on: unknown,age: 0.1,tracking: false,
+                                   from: remote,toward: target,length: 0.02,allowUnknown: true) == .stop)
+        // As soon as new mapped walkable cells cover the dog, ordinary A* wins.
+        precondition(open.route(from: remote,to: .point(end)) == nil)
+        precondition(open.unknownWaypoint(from: remote,to: .point(end)) != nil)
+        precondition(changed.route(from: start,to: .point(end)) != nil)
+        hybrid.cancel()
+        precondition(hybrid.advance(hybridID,on: unknown,age: 0.1,tracking: true,
+                                   from: remote,toward: target,length: 0.02,allowUnknown: true) == .stop)
+        print("PASS: unknown-space manual fallback, obstacle clearance, strict fetch gate, fresh tracking and smart route recovery")
         print("PASS: mid-walk detour, full closure, stale data, tracking loss, joystick and late completion")
         print("PASS: mesh rasterization, depth persistence and gait bounds")
         print("PASS: straight, four legs, dynamic invalidation, L-wall, blocked, unknown, corner, clearance, recall, downgrade and interruption")
