@@ -114,9 +114,13 @@ struct NavSurvey {
 struct NavGrid {
     let free: Set<NavCell>
     let solid: Set<NavCell>
+    private let observedFloor: Set<NavCell>
+    private let obstacleRadius: Float
     init(_ survey: NavSurvey, radius: Float = NavPolicy.radius) {
         let measured = survey.floor.subtracting(survey.blocked)
         solid = survey.blocked
+        observedFloor = survey.floor
+        obstacleRadius = max(0,radius)
         guard radius > 0 else { free = measured; return }
         // Erode from boundary cells, including holes in the scan. Unknown is never free.
         let r = radius / NavPolicy.pitch
@@ -170,6 +174,43 @@ struct NavGrid {
 
     func clear(_ a: NavPoint, _ b: NavPoint) -> Bool {
         traverse(a,b) { free.contains($0) }
+    }
+
+    // Only explicit user movement may cross unknown space. Never treat a
+    // measured obstacle as free, including the dog's clearance envelope.
+    func clearOfKnownObstacles(_ a: NavPoint, _ b: NavPoint) -> Bool {
+        guard !solid.isEmpty else { return true }
+        let r = obstacleRadius / NavPolicy.pitch
+        let n = Int(ceil(r)) + 1
+        return traverse(a,b) { cell in
+            if solid.contains(cell) { return false }
+            guard r > 0 else { return true }
+            for x in -n...n {
+                for z in -n...n {
+                    let dx = max(0,abs(x)-1), dz = max(0,abs(z)-1)
+                    if Float(dx*dx+dz*dz) <= r*r && solid.contains(cell.offset(x,z)) { return false }
+                }
+            }
+            return true
+        }
+    }
+
+    // Prefer the existing strict route. If it is unavailable because some
+    // space was never scanned, a manual command can approach the target.
+    // This is a destination, not a validated straight-line path: each frame
+    // still checks known obstacles, and new surveys retry normal A*.
+    func unknownWaypoint(from start: NavPoint, to goal: NavGoal) -> NavPoint? {
+        let target = goal.position
+        let distance = navDistance(start,target)
+        guard distance.isFinite, clearOfKnownObstacles(start,start) else { return nil }
+        let stop = goal.isOwner ? NavPolicy.nearOwner : 0
+        let end = distance <= stop || distance < 0.0005 ? start :
+            start + (target-start) * ((distance-stop)/distance)
+        if !free.contains(NavCell(start)) { return end }
+        if !traverse(start,end,permits: { observedFloor.contains($0) || solid.contains($0) }) {
+            return end
+        }
+        return nil // no optimistic shortcut through a wholly observed blocked route
     }
 
     func valid(from start: NavPoint, via path: [NavPoint]) -> Bool {
@@ -320,13 +361,14 @@ enum NavAdvance: Equatable {
 
 extension NavTicket {
     func advance(_ id: UInt64, on grid: NavGrid, age: TimeInterval, tracking: Bool,
-                 from current: NavPoint, toward end: NavPoint, length: Float) -> NavAdvance {
+                 from current: NavPoint, toward end: NavPoint, length: Float, allowUnknown: Bool = false) -> NavAdvance {
         guard accepts(id), tracking, age >= 0, age < 0.65,
               length.isFinite, length >= 0, length <= 0.05 else { return .stop }
         if age > 0.28 || length == 0 { return .wait }
         let distance = navDistance(current,end)
         guard distance > 0 else { return .wait }
         let next = current + (end - current) * min(1,length / distance)
-        return grid.clear(current,next) ? .move(next) : .stop
+        let clear = allowUnknown ? grid.clearOfKnownObstacles(current,next) : grid.clear(current,next)
+        return clear ? .move(next) : .stop
     }
 }
