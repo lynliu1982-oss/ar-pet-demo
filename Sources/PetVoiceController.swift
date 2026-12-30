@@ -316,6 +316,9 @@ final class PetVoiceController: ObservableObject {
                 }, onActivity: { [weak self] time in
                     guard let self, self.generation == token else { return }
                     self.endpoint.speech(at:time)
+                    if self.utterance.isEmpty && self.active && self.status != "正在听 · 等待转写" {
+                        self.status = "正在听 · 等待转写"
+                    }
                 }, onFailure: { [weak self] error in
                     guard let self, self.generation == token else { return }
                     self.stop()
@@ -338,37 +341,58 @@ final class PetVoiceController: ObservableObject {
         guard active || starting, utterance.accept(update) else { return }
         guard !utterance.isEmpty else { return }
         endpoint.revision(at:ProcessInfo.processInfo.systemUptime)
-        transcript = "正在收集整句…"
-        recognizedCommand = "等待说完"
-        routedCommand = "尚未执行"
+        // Display Apple's revisable live text as soon as it arrives. This
+        // is a preview only: never route or execute from this callback.
+        let preview = utterance.text
+        if transcript != preview { transcript = preview }
+        if status != "正在听 · 实时转写" { status = "正在听 · 实时转写" }
+        if recognizedCommand != "等待说完" { recognizedCommand = "等待说完" }
+        if routedCommand != "尚未执行" { routedCommand = "尚未执行" }
+    }
+
+    private var awaitingNameContinuation: Bool {
+        let spoken = LocalPetCommandParser.normalized(utterance.text)
+        let petName = LocalPetCommandParser.normalized(name)
+        return !spoken.isEmpty && !petName.isEmpty && petName.hasPrefix(spoken)
     }
 
     private func startEndpointMonitor(token: Int) {
         endpointTask?.cancel()
         endpointTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds:100_000_000)
+                try? await Task.sleep(nanoseconds:70_000_000)
                 guard let self, !Task.isCancelled, self.generation == token,
                       self.active, let capture = self.capture else { return }
                 guard !self.utterance.isEmpty,
-                      self.endpoint.ready(at:ProcessInfo.processInfo.systemUptime) else { continue }
+                      self.endpoint.ready(at:ProcessInfo.processInfo.systemUptime,
+                                          nameOnly:self.awaitingNameContinuation) else { continue }
                 let lastActivity = self.endpoint.lastSpeech
-                // Ask SpeechAnalyzer to finalize the audio already consumed;
-                // the result stream can still have pending finalized text.
-                do { try await capture.finalizePending() }
-                catch {
-                    guard !Task.isCancelled, self.generation == token else { return }
-                    self.status = "等待本地语音确认"
-                    continue
+                // Final Apple results need no second finalization round.
+                // Otherwise ask the analyzer to finalize the spoken range and
+                // give the result callback a short, bounded settling window.
+                if !self.utterance.isFinal {
+                    self.status = "确认整句…"
+                    do { try await capture.finalizePending() }
+                    catch {
+                        guard !Task.isCancelled, self.generation == token else { return }
+                        self.status = "等待本地语音确认"
+                        continue
+                    }
+                    try? await Task.sleep(nanoseconds:120_000_000)
+                    for _ in 0..<4 {
+                        guard !Task.isCancelled, self.generation == token, self.active else { return }
+                        if self.endpoint.lastSpeech > lastActivity ||
+                            self.endpoint.ready(at:ProcessInfo.processInfo.systemUptime,
+                                                nameOnly:self.awaitingNameContinuation) { break }
+                        try? await Task.sleep(nanoseconds:60_000_000)
+                    }
                 }
-                try? await Task.sleep(nanoseconds:380_000_000)
                 guard !Task.isCancelled, self.generation == token, self.active else { return }
-                let now = ProcessInfo.processInfo.systemUptime
-                // Someone spoke again while the analyzer was finishing: keep
-                // everything and wait for the next complete pause instead.
+                // Speech resumed during finalization: retain the full text and
+                // wait for a new pause; never execute an unfinished preview.
                 guard self.endpoint.lastSpeech <= lastActivity,
-                      now - self.endpoint.lastSpeech >= 1.05,
-                      now - self.endpoint.lastRevision >= 0.30,
+                      self.endpoint.ready(at:ProcessInfo.processInfo.systemUptime,
+                                          nameOnly:self.awaitingNameContinuation),
                       let spoken = self.utterance.commit() else { continue }
                 self.endpoint.reset()
                 self.transcript = spoken
