@@ -47,19 +47,29 @@ def add_aligned(z,name,data):
     z.writestr(info,data)
 
 def main():
-    # Spaniel assets ship in Assets-part3.zip; extract them here so the CI
-    # workflows (which only unzip part1/part2) need no changes.
-    part3=ROOT/"Assets-part3.zip"
-    if part3.exists():
-        with zipfile.ZipFile(part3) as z:
-            for name in z.namelist():
-                if name.startswith("Assets/spaniel-") and name.endswith(".usdz"):
-                    target=ROOT/name
-                    target.parent.mkdir(parents=True,exist_ok=True)
-                    target.write_bytes(z.read(name))
-                    print("Extracted spaniel asset:",name)
-    # Existing asset bundle provides the same licensed textures; geometry is
-    # replaced with the welded, watertight 105k-triangle mobile mesh.
+    # Only extract the shipped animations. A missing transition must fail the
+    # build even on a machine that has stale files from a previous checkout.
+    required = {"Assets/spaniel-" + clip + ".usdz" for clip in
+                ("idle", "walk", "run", "sit", "eat", "sit-down", "sit-idle", "stand-up")}
+    ASSETS.mkdir(exist_ok=True)
+    with zipfile.ZipFile(ROOT / "Assets-part3.zip") as archive:
+        names = archive.namelist()
+        missing = sorted(name for name in required if names.count(name) != 1)
+        if missing:
+            raise ValueError(f"Missing or duplicate spaniel clips: {missing}")
+        for name in sorted(required):
+            target = ROOT / name
+            target.write_bytes(archive.read(name))
+            with zipfile.ZipFile(target) as model:
+                layers = model.namelist()
+                if not layers or not layers[0].endswith((".usdc", ".usda", ".usd")):
+                    raise ValueError(f"No USD root in {name}")
+                if not any(path.lower().endswith((".png", ".jpg", ".jpeg")) for path in layers):
+                    raise ValueError(f"No embedded textures in {name}")
+                if model.testzip() is not None:
+                    raise ValueError(f"Damaged spaniel clip: {name}")
+            print("Verified spaniel asset:", name)
+    # Rebuild the retriever from the checked mesh and original textures.
     model_dir=ROOT/"ModelData"
     manifest=json.loads((model_dir/"manifest.json").read_text())
     with zipfile.ZipFile(ASSETS/"idle.usdz") as z:

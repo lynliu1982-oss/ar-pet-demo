@@ -13,8 +13,13 @@ concurrency:
   group: ar-pet-testflight
   cancel-in-progress: false
 jobs:
+  verify-source:
+    if: ${{ github.repository == 'lynliu1982-oss/ar-pet-demo' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish }}
+    uses: ./.github/workflows/build.yml
+
   release-ar-pet:
-    if: ${{ inputs.publish && github.ref == 'refs/heads/main' }}
+    needs: verify-source
+    if: ${{ needs.verify-source.result == 'success' && github.repository == 'lynliu1982-oss/ar-pet-demo' && github.ref == 'refs/heads/main' && inputs.publish }}
     outputs:
       build_number: ${{ steps.build_number.outputs.number }}
     runs-on: macos-26-intel
@@ -23,20 +28,14 @@ jobs:
       - name: Checkout only the reviewed AR Pet Demo revision
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           path: ar-pet
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Require the reviewed Build 24 code lineage
+      - name: Require this repository's current main and both dog histories
         working-directory: ar-pet
-        run: |
-          set -euo pipefail
-          base=78a7a176ea6aa0f5a6a2b3f3f26880c224495cec
-          git cat-file -e "$base^{commit}" 2>/dev/null || git fetch origin "$base"
-          if ! git merge-base --is-ancestor "$base" HEAD; then
-            echo "::error::main does not include the reviewed Build 24 source. Merge and test the feature lineage before release."
-            exit 1
-          fi
+        run: bash scripts/check-baseline.sh release
 
       - name: Read build number and check signing configuration
         id: build_number
@@ -72,9 +71,7 @@ jobs:
           set -euo pipefail
           unzip -q Assets-part1.zip
           unzip -q Assets-part2.zip
-          if [ -f Assets-part3.zip ]; then unzip -q Assets-part3.zip; fi
           xcodegen generate
-          # The pinned revision passed command tests above; the device archive below compiles independently.
 
       - name: Prepare isolated Python environment
         run: |
@@ -167,18 +164,7 @@ jobs:
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/ARPetDemo.xcarchive"             -exportPath "$RUNNER_TEMP/arpet-export"             -exportOptionsPlist "$RUNNER_TEMP/arpet-export.plist"
           IPA="$(find "$RUNNER_TEMP/arpet-export" -maxdepth 1 -name '*.ipa' -print -quit)"
           test -n "$IPA"
-          python3 - "$IPA" <<'PY'
-          import os, plistlib, sys, zipfile
-          with zipfile.ZipFile(sys.argv[1]) as z:
-              files=[x for x in z.namelist() if x.startswith("Payload/") and x.count("/")==2 and x.endswith(".app/Info.plist")]
-              assert len(files)==1
-              p=plistlib.loads(z.read(files[0]))
-              assert p["CFBundleIdentifier"]=="com.lennywang1331.arpetdemo"
-              assert p["CFBundleVersion"]==os.environ["AR_PET_BUILD"]
-              for asset in ("idle","walk","run","spaniel-idle","spaniel-walk","spaniel-run","spaniel-sit","spaniel-eat"):
-                  assert any(x.endswith(".app/"+asset+".usdz") for x in z.namelist()), "Missing animation: "+asset
-              print("Verified AR Pet IPA",p["CFBundleVersion"])
-          PY
+          python3 ar-pet/scripts/verify-bundle.py "$IPA"
 
       - name: Upload exclusively AR Pet Demo with Xcode
         env:
@@ -212,6 +198,7 @@ jobs:
           p.update({"destination":"upload","manageAppVersionAndBuildNumber":False})
           (root/"arpet-upload.plist").write_bytes(plistlib.dumps(p))
           PY
+          bash ar-pet/scripts/check-baseline.sh release
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/ARPetDemo.xcarchive" -exportPath "$RUNNER_TEMP/arpet-upload" -exportOptionsPlist "$RUNNER_TEMP/arpet-upload.plist" -allowProvisioningUpdates -authenticationKeyPath "$AUTH_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
           echo "Upload accepted; App Store Connect processing is separate."
 
@@ -232,7 +219,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/arpet-check"
           "$RUNNER_TEMP/arpet-check/bin/pip" install --quiet PyJWT cryptography
-      - name: Confirm AR Pet Demo build, group and invitation
+      - name: Confirm AR Pet Demo build and internal group access
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
