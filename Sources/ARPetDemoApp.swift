@@ -16,8 +16,56 @@ struct ARPetDemoApp: App {
     }
 }
 
+enum PetKind: String, CaseIterable, Identifiable {
+    case golden, spaniel
+    var id: String { rawValue }
+    var title: String { self == .golden ? "金毛" : "史宾格" }
+    var resourcePrefix: String { self == .golden ? "" : "spaniel-" }
+    var actions: [PetAction] {
+        switch self {
+        case .golden: return [.walk, .run, .jump, .turnHead, .paw, .bark]
+        case .spaniel: return [.walk, .run, .sit, .eat, .bark]
+        }
+    }
+    // Native gait cycle lengths from each rig's 24 fps clips.
+    func duration(_ action: PetAction) -> Double {
+        switch (self, action) {
+        case (.golden, .walk): return 1.34
+        case (.golden, .run): return 0.94
+        case (.spaniel, .walk): return 0.67
+        case (.spaniel, .run): return 0.375
+        case (_, .jump): return 1.5
+        case (_, .turnHead): return 2.0
+        case (_, .paw): return 2.5
+        case (_, .sit): return 6.67
+        case (_, .eat): return 4.17
+        case (_, .bark): return 1.15
+        }
+    }
+    // Golden speeds measured from contact-phase toe motion in the original
+    // 24 fps rig: walk ~0.94 m/s, run ~4.2 m/s at native playback rate.
+    // Spaniel cycles are about half as long; speeds are scaled to a similar
+    // stride length and need on-device confirmation.
+    func playbackRate(_ action: PetAction) -> Float {
+        guard action == .run else { return 1.0 }
+        return self == .golden ? 0.45 : 0.60
+    }
+    func nativeSpeed(_ action: PetAction) -> Float {
+        switch (self, action) {
+        case (.golden, .walk): return 0.94
+        case (.golden, .run): return 4.2
+        case (.spaniel, .walk): return 0.85
+        case (.spaniel, .run): return 3.2
+        default: return 0
+        }
+    }
+    func speed(_ action: PetAction) -> Float {
+        nativeSpeed(action) * playbackRate(action)
+    }
+}
+
 enum PetAction: String, CaseIterable, Identifiable {
-    case walk, run, jump, turnHead, paw, bark
+    case walk, run, jump, turnHead, paw, sit, eat, bark
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -26,6 +74,8 @@ enum PetAction: String, CaseIterable, Identifiable {
         case .jump: return "跳"
         case .turnHead: return "转头"
         case .paw: return "握手"
+        case .sit: return "坐下"
+        case .eat: return "吃饭"
         case .bark: return "叫"
         }
     }
@@ -36,36 +86,18 @@ enum PetAction: String, CaseIterable, Identifiable {
         case .jump: return "arrow.up"
         case .turnHead: return "arrow.left.and.right"
         case .paw: return "pawprint.fill"
+        case .sit: return "figure.seated.side"
+        case .eat: return "fork.knife"
         case .bark: return "speaker.wave.2.fill"
         }
     }
-    var duration: Double {
-        switch self {
-        case .walk: return 1.34
-        case .run: return 0.94
-        case .jump: return 1.5
-        case .turnHead: return 2.0
-        case .paw: return 2.5
-        case .bark: return 1.15
-        }
-    }
-    // Measured from contact-phase toe motion in the original 24 fps rig.
-    // walk: ~0.94 m/s and run: ~4.2 m/s at native playback rate.
-    var playbackRate: Float { self == .run ? 0.45 : 1.0 }
-    var speed: Float {
-        switch self {
-        case .walk: return 0.94
-        case .run: return 4.2 * playbackRate
-        default: return 0
-        }
-    }
-    var distance: Float { speed * Float(duration) }
 }
 
 @MainActor
 final class PetScene: NSObject, ObservableObject {
     @Published var placed = false
     @Published var selected: PetAction?
+    @Published var petKind: PetKind = .golden
     @Published var status = "缓慢移动手机扫描地面，再轻点地面放置狗狗"
     let view = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
     private var anchor: AnchorEntity?
@@ -161,11 +193,13 @@ final class PetScene: NSObject, ObservableObject {
 
     @discardableResult
     private func show(_ name: String, loop: Bool, speed: Float = 1) -> Bool {
+        // Spaniel has no bark clip; it barks from idle with the shared audio.
+        let resource = petKind.resourcePrefix + (petKind == .spaniel && name == "bark" ? "idle" : name)
         do {
-            let entity = try load(name)
+            let entity = try load(resource)
             guard let animated = animatedChild(entity),
                   let animation = animated.availableAnimations.first else {
-                status = "动画资源未能加载：\(name)"
+                status = "动画资源未能加载：\(resource)"
                 return false
             }
             playback?.stop()
@@ -270,7 +304,7 @@ final class PetScene: NSObject, ObservableObject {
     }
 
     private func walkOrRun(_ action: PetAction, angle: Float, distance: Float) {
-        guard placed, action.speed > 0 else { return }
+        guard placed, petKind.speed(action) > 0 else { return }
         stopJoystick(returnToIdle: false)
         finishTask?.cancel()
         stopBark()
@@ -291,7 +325,7 @@ final class PetScene: NSObject, ObservableObject {
             return
         }
         mover.orientation = simd_quatf(angle: direction, axis: SIMD3<Float>(0, 1, 0))
-        guard show(action.rawValue, loop: true, speed: action.playbackRate) else { return }
+        guard show(action.rawValue, loop: true, speed: petKind.playbackRate(action)) else { return }
         selected = action
         status = abs(direction - angle) > 0.01 ? "发现障碍 · 狗狗绕向空路" : "正在移动：\(action.title)"
         let vector = heading(direction)
@@ -314,7 +348,7 @@ final class PetScene: NSObject, ObservableObject {
                     }
                     checked = now
                 }
-                let step = min(remaining, action.speed * Float(min(now - last, 0.05)))
+                let step = min(remaining, self.petKind.speed(action) * Float(min(now - last, 0.05)))
                 self.mover.position += vector * step
                 remaining -= step
                 last = now
@@ -364,7 +398,7 @@ final class PetScene: NSObject, ObservableObject {
                 let intensity = (power - 0.12) / 0.88
                 // Keep gait playback at the same speed as physical translation.
                 let metersPerSecond: Float = running ? (1.0 + 0.9 * intensity) : (0.22 + 0.72 * intensity)
-                let nativeSpeed: Float = running ? 4.2 : 0.94
+                let nativeSpeed: Float = self.petKind.nativeSpeed(action)
                 let animationRate = metersPerSecond / nativeSpeed
                 let angleChanged: Bool
                 if let previous = lastDesired {
@@ -416,9 +450,9 @@ final class PetScene: NSObject, ObservableObject {
     func play(_ action: PetAction) {
         guard placed else { return }
         stopJoystick(returnToIdle: false)
-        if action.speed > 0 {
+        if petKind.speed(action) > 0 {
             let forward = mover.orientation.act(SIMD3<Float>(0, 0, 1))
-            walkOrRun(action, angle: atan2(forward.x, forward.z), distance: action.distance)
+            walkOrRun(action, angle: atan2(forward.x, forward.z), distance: petKind.speed(action) * Float(petKind.duration(action)))
             return
         }
         finishTask?.cancel()
@@ -434,9 +468,24 @@ final class PetScene: NSObject, ObservableObject {
         selected = action
         status = "正在表演：\(action.title)"
         finishTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(action.duration * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(self.petKind.duration(action) * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
             self.playIdle()
+        }
+    }
+
+    func switchPet(_ kind: PetKind) {
+        guard kind != petKind else { return }
+        stopJoystick(returnToIdle: false)
+        finishTask?.cancel()
+        stopBark()
+        petKind = kind
+        selected = nil
+        if placed {
+            playIdle()
+            status = "已切换到\(kind.title) · 拖动摇杆控制狗狗"
+        } else {
+            status = "已切换到\(kind.title) · 轻点地面放置狗狗"
         }
     }
 
@@ -538,6 +587,19 @@ struct DemoView: View {
                     Text("AR Pet Demo")
                         .font(.headline.weight(.semibold))
                     Spacer()
+                    HStack(spacing: 4) {
+                        ForEach(PetKind.allCases) { kind in
+                            Button(kind.title) { pet.switchPet(kind) }
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                                .foregroundStyle(pet.petKind == kind ? Color.black : Color.white)
+                                .background(pet.petKind == kind ? Color.yellow : Color.white.opacity(0.13),
+                                            in: Capsule())
+                        }
+                    }
+                    .padding(4)
+                    .background(.ultraThinMaterial, in: Capsule())
                     Button(action: pet.reset) {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 17, weight: .semibold))
@@ -567,7 +629,7 @@ struct DemoView: View {
                 }
                 .padding(.horizontal, 18)
                 HStack(spacing: 7) {
-                    ForEach(PetAction.allCases) { action in
+                    ForEach(pet.petKind.actions) { action in
                         Button {
                             pet.play(action)
                         } label: {

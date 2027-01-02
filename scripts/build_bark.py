@@ -49,6 +49,17 @@ def add_aligned(z,name,data):
     z.writestr(info,data)
 
 def main():
+    # Spaniel assets ship in Assets-part3.zip; extract them here so the CI
+    # workflows (which only unzip part1/part2) need no changes.
+    part3=ROOT/"Assets-part3.zip"
+    if part3.exists():
+        with zipfile.ZipFile(part3) as z:
+            for name in z.namelist():
+                if name.startswith("Assets/spaniel-") and name.endswith(".usdz"):
+                    target=ROOT/name
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    target.write_bytes(z.read(name))
+                    print("Extracted spaniel asset:",name)
     # Existing asset bundle provides the same licensed textures; geometry is
     # replaced with the welded, watertight 105k-triangle mobile mesh.
     model_dir=ROOT/"ModelData"
