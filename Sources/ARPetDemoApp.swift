@@ -269,10 +269,19 @@ final class PetScene: NSObject, ObservableObject {
         lookController.discardUnusedMaterials()
         let loadStart = CACurrentMediaTime()
         let request = Task { @MainActor () throws -> Entity in
-            if #available(iOS 18, *) {
-                return try await Entity(contentsOf: url)
+            func prepare(_ entity: Entity) async throws -> Entity {
+                if name.hasPrefix("spaniel-") {
+                    try await SpanielCoat.apply(to: entity)
+                }
+                return entity
             }
-            for try await entity in Entity.loadAsync(contentsOf: url).values { return entity }
+            if #available(iOS 18, *) {
+                let entity = try await Entity(contentsOf: url)
+                return try await prepare(entity)
+            }
+            for try await entity in Entity.loadAsync(contentsOf: url).values {
+                return try await prepare(entity)
+            }
             throw CancellationError()
         }
         pendingModels[name] = request
