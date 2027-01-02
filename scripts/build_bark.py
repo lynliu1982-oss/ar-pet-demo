@@ -52,6 +52,10 @@ def main():
     required = {"Assets/spaniel-" + clip + ".usdz" for clip in
                 ("idle", "walk", "run", "sit", "eat", "sit-down", "sit-idle", "stand-up")}
     ASSETS.mkdir(exist_ok=True)
+    # Normalize the spaniel's body material to the same native USD Preview
+    # Surface network used by the working golden retriever. Keep the rig,
+    # motion, fur meshes and original image textures unchanged.
+    material_patches=json.loads((ROOT/"ModelData/spaniel-material-patches.json").read_text())
     with zipfile.ZipFile(ROOT / "Assets-part3.zip") as archive:
         names = archive.namelist()
         missing = sorted(name for name in required if names.count(name) != 1)
@@ -59,7 +63,22 @@ def main():
             raise ValueError(f"Missing or duplicate spaniel clips: {missing}")
         for name in sorted(required):
             target = ROOT / name
-            target.write_bytes(archive.read(name))
+            original=archive.read(name)
+            spec=material_patches[pathlib.Path(name).stem]
+            import io
+            with zipfile.ZipFile(io.BytesIO(original)) as source:
+                members=source.namelist()
+                root=members[0]
+                layer=source.read(root)
+                assert sha(layer)==spec["original_sha256"], "Unexpected spaniel source layer"
+                fixed=patch(layer,base64.b64decode(spec["delta"]))
+                assert sha(fixed)==spec["patched_sha256"], "Spaniel material patch mismatch"
+                tmp=target.with_suffix(".usdz.tmp")
+                with zipfile.ZipFile(tmp,"w") as output:
+                    add_aligned(output,root,fixed)
+                    for member in members[1:]:
+                        add_aligned(output,member,source.read(member))
+            tmp.replace(target)
             with zipfile.ZipFile(target) as model:
                 layers = model.namelist()
                 if not layers or not layers[0].endswith((".usdc", ".usda", ".usd")):

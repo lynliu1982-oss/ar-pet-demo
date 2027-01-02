@@ -44,6 +44,7 @@ jobs:
           unzip -q Assets-part1.zip
           unzip -q Assets-part2.zip
           xcodegen generate
+          python3 scripts/check-spaniel-material.py
 
       - name: Build and verify simulator Debug
         run: |
