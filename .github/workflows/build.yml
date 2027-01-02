@@ -11,7 +11,7 @@ jobs:
       - name: Install XcodeGen
         run: command -v xcodegen || brew install xcodegen
       - name: Extract bundled assets
-        run: unzip -q Assets-part1.zip && unzip -q Assets-part2.zip
+        run: unzip -q Assets-part1.zip && unzip -q Assets-part2.zip && unzip -q Assets-part3.zip
       - name: Generate project
         run: xcodegen generate
       - name: Build unsigned simulator app
