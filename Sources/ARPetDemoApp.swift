@@ -467,8 +467,9 @@ final class PetScene: NSObject, ObservableObject {
         }
         selected = action
         status = "正在表演：\(action.title)"
+        let duration = petKind.duration(action)
         finishTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(self.petKind.duration(action) * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
             self.playIdle()
         }
