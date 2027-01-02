@@ -24,7 +24,19 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: ar-pet
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Require the reviewed Build 24 code lineage
+        working-directory: ar-pet
+        run: |
+          set -euo pipefail
+          base=78a7a176ea6aa0f5a6a2b3f3f26880c224495cec
+          git cat-file -e "$base^{commit}" 2>/dev/null || git fetch origin "$base"
+          if ! git merge-base --is-ancestor "$base" HEAD; then
+            echo "::error::main does not include the reviewed Build 24 source. Merge and test the feature lineage before release."
+            exit 1
+          fi
 
       - name: Read build number and check signing configuration
         id: build_number
