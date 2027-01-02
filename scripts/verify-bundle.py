@@ -31,8 +31,9 @@ def verify(app):
     resources.update(f"spaniel-{name}.usdz" for name in SPANIEL)
     resources.update("motion-" + clip["id"] + ".json" for clip in catalog["clips"])
     resources.update({"motion-catalog.json", "bark.m4a",
-                      "arpet-fur-roughness.png", "arpet-fur-normal-soft.png"})
-    if len(resources) != 50:
+                      "arpet-fur-roughness.png", "arpet-fur-normal-soft.png",
+                      "spaniel-coat.jpg", "spaniel-normal.jpg"})
+    if len(resources) != 52:
         raise ValueError("Unexpected number of unique AR Pet resources")
     for name in sorted(resources):
         data = (app / name).read_bytes()
