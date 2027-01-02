@@ -129,14 +129,75 @@ enum PetIntent: Equatable {
     case moveTo(SIMD3<Float>)
 }
 
+enum PetKind: String, CaseIterable, Identifiable {
+    case golden, spaniel
+    var id: String { rawValue }
+    var title: String { self == .golden ? "金毛" : "史宾格" }
+    // Actions actually present on each dog's rig. The spaniel ships
+    // idle/walk/run/sit/eat clips (bark reuses the shared audio from idle);
+    // it has no jump/paw/roll/scratch/shake/play-bow or motion-bank clips.
+    var availableActions: Set<PetAction> {
+        switch self {
+        case .golden: return [.walk, .run, .jump, .paw, .lieDown, .roll, .scratchEar, .shakeOff, .playBow, .bark]
+        case .spaniel: return [.walk, .run, .bark, .spin, .eat]
+        }
+    }
+    var supportsLibrary: Bool { self == .golden }
+    // Native gait speed (m/s) at playback rate 1. Golden measured from the
+    // rig; spaniel cycles are about half as long, scaled to a similar stride
+    // length and still to be confirmed on device.
+    func nativeSpeed(running: Bool) -> Float {
+        switch (self, running) {
+        case (.golden, false): return 0.94
+        case (.golden, true): return 4.2
+        case (.spaniel, false): return 0.85
+        case (.spaniel, true): return 3.2
+        }
+    }
+    // Posture transitions are derived from the spaniel's sit performance.
+    // It can face the camera and share bark audio, but cannot play golden clips.
+    func clip(for name: String) -> String? {
+        guard self == .spaniel else { return name }
+        switch name {
+        case "idle", "bark", "lookUp", "turnHead": return "spaniel-idle"
+        case "walk": return "spaniel-walk"
+        case "run": return "spaniel-run"
+        case "eat": return "spaniel-eat"
+        case "sitDown": return "spaniel-sit-down"
+        case "sitIdle": return "spaniel-sit-idle"
+        case "standUp": return "spaniel-stand-up"
+        default: return nil
+        }
+    }
+}
+
 struct PetProfile {
     var name: String
     let rig: PetRigFamily
     let species: PetSpecies
     // These are the clips actually present on this individual's rig.
-    var availableActions: Set<PetAction>
-    static let demoDog = PetProfile(name: "豆豆", rig: .quadruped, species: .dog,
-                                    availableActions: [.walk, .run, .jump, .paw, .lieDown, .roll, .scratchEar, .shakeOff, .playBow, .bark])
+    let availableActions: Set<PetAction>
+    private(set) var dogKind: PetKind?
+
+    init(name: String, rig: PetRigFamily, species: PetSpecies, availableActions: Set<PetAction>) {
+        self.name = name
+        self.rig = rig
+        self.species = species
+        self.availableActions = availableActions
+    }
+
+    init(dog kind: PetKind, name: String) {
+        self.init(name: name, rig: .quadruped, species: .dog, availableActions: kind.availableActions)
+        dogKind = kind
+    }
+
+    static let demoDog = PetProfile(dog: .golden, name: "豆豆")
+
+    var supportsFetch: Bool {
+        guard species == .dog, rig == .quadruped, availableActions.contains(.walk) else { return false }
+        // Spaniel picks up with its native eat clip, independently of bank routing.
+        return dogKind == .spaniel ? availableActions.contains(.eat) : dogKind?.supportsLibrary == true
+    }
 }
 
 enum PetBehavior: Equatable {
@@ -175,7 +236,7 @@ enum PetCommandRouter {
             case .other: return .vocalize(.silent)
             }
         case .come: return profile.availableActions.contains(.walk) ? .come : nil
-        case .sit: return profile.availableActions.contains(.lieDown) ? .sit : nil
+        case .sit: return (profile.dogKind != nil || profile.availableActions.contains(.lieDown)) ? .sit : nil
         case .stand: return profile.availableActions.contains(.walk) ? .stand : nil
         case .lookAtOwner: return profile.availableActions.contains(.walk) ? .lookAtOwner : nil
         case .stop: return .stop
@@ -184,7 +245,7 @@ enum PetCommandRouter {
         case .joystickEnd: return .joystickEnd
         case .moveTo(let point):
             return profile.availableActions.contains(.walk) ? .moveTo(point) : nil
-        case .library(let action): return profile.species == .dog ? .library(action) : nil
+        case .library(let action): return profile.dogKind?.supportsLibrary == true ? .library(action) : nil
         case .perform(let action):
             if action == .bark {
                 switch profile.species {

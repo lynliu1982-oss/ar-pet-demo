@@ -17,55 +17,12 @@ struct ARPetDemoApp: App {
     }
 }
 
-enum PetKind: String, CaseIterable, Identifiable {
-    case golden, spaniel
-    var id: String { rawValue }
-    var title: String { self == .golden ? "金毛" : "史宾格" }
-    // Actions actually present on each dog's rig. The spaniel ships
-    // idle/walk/run/sit/eat clips (bark reuses the shared audio from idle);
-    // it has no jump/paw/roll/scratch/shake/play-bow or motion-bank clips.
-    var availableActions: Set<PetAction> {
-        switch self {
-        case .golden: return [.walk, .run, .jump, .paw, .lieDown, .roll, .scratchEar, .shakeOff, .playBow, .bark]
-        case .spaniel: return [.walk, .run, .bark, .lieDown, .spin, .eat]
-        }
-    }
-    var supportsLibrary: Bool { self == .golden }
-    // Native gait speed (m/s) at playback rate 1. Golden measured from the
-    // rig; spaniel cycles are about half as long, scaled to a similar stride
-    // length and still to be confirmed on device.
-    func nativeSpeed(running: Bool) -> Float {
-        switch (self, running) {
-        case (.golden, false): return 0.94
-        case (.golden, true): return 4.2
-        case (.spaniel, false): return 0.85
-        case (.spaniel, true): return 3.2
-        }
-    }
-    // Map a golden clip name to this dog's bundled clip. Spaniel posture
-    // clips are derived from its sit performance (sit-down/sit-idle/stand-up);
-    // lying reuses the sitting clips because the spaniel has no lie clip.
-    func clip(for name: String) -> String {
-        guard self == .spaniel else { return name }
-        switch name {
-        case "idle", "bark", "lookUp", "turnHead": return "spaniel-idle"
-        case "walk": return "spaniel-walk"
-        case "run": return "spaniel-run"
-        case "eat": return "spaniel-eat"
-        case "sitDown", "lieDown": return "spaniel-sit-down"
-        case "sitIdle", "lieIdle": return "spaniel-sit-idle"
-        case "standUp", "riseFromLie": return "spaniel-stand-up"
-        default: return "spaniel-idle"
-        }
-    }
-}
-
 @MainActor
 final class PetScene: NSObject, ObservableObject {
     @Published var placed = false
     @Published var selected: PetAction?
     @Published private(set) var profile = PetProfile.demoDog
-    @Published private(set) var petKind: PetKind = .golden
+    var petKind: PetKind { profile.dogKind ?? .golden }
     @Published var status = "缓慢移动手机扫描地面，再轻点地面放置狗狗"
     @Published private(set) var lookPreset: PetLookPreset = .optimized
     @Published private(set) var lookReady = false
@@ -181,7 +138,10 @@ final class PetScene: NSObject, ObservableObject {
         mover.addChild(soundEmitter)
         view.session.run(config)
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(place(_:))))
-        Task { @MainActor [weak self] in _ = try? await self?.load("sitIdle") }
+        Task { @MainActor [weak self] in
+            guard let self, let clip = self.petKind.clip(for: "sitIdle") else { return }
+            _ = try? await self.load(clip)
+        }
     }
 
     private func prepareLookResources() {
@@ -339,7 +299,10 @@ final class PetScene: NSObject, ObservableObject {
     private func show(_ name: String, loop: Bool, speed: Float = 1, resting: Bool = false) async -> Bool {
         guard !Task.isCancelled, placed else { return false }
         if !resting { restTask?.cancel() }
-        let name = petKind.clip(for: name)
+        guard let name = petKind.clip(for: name) else {
+            status = "当前宠物没有此动作"
+            return false
+        }
         do {
             let entity = try await load(name)
             guard !Task.isCancelled, placed else { return false }
@@ -423,6 +386,7 @@ final class PetScene: NSObject, ObservableObject {
             if let pending = self.postureTask { await pending.value }
             guard !Task.isCancelled else { return }
             if self.posture == .standing { await self.changePosture("sitDown", to: .sitting) }
+            guard self.profile.availableActions.contains(.lieDown) else { return }
             let remaining = max(0, 8 - (CACurrentMediaTime() - start))
             try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
             guard !Task.isCancelled, self.placed, self.joystickTask == nil else { return }
@@ -758,8 +722,8 @@ final class PetScene: NSObject, ObservableObject {
 
     func switchPet(_ kind: PetKind) {
         guard kind != petKind else { return }
-        petKind = kind
-        profile.availableActions = kind.availableActions
+        profile = PetProfile(dog: kind, name: profile.name)
+        previousChoice = nil
         cancelFetch()
         cancelCompanionTimer()
         companionOwnsCommand = false
@@ -791,9 +755,6 @@ final class PetScene: NSObject, ObservableObject {
         guard let behavior = PetCommandRouter.resolve(intent, profile: profile) else {
             status = "该宠物暂不支持这个动作"
             return
-        }
-        if case .library = behavior, !petKind.supportsLibrary {
-            status = "史宾格暂不支持动作库 · 它有走/跑/坐/吃/叫"; return
         }
         if case .library = behavior, !bankEnabled { status = "动作库已关闭"; return }
         // Manual commands always win. Ignore neutral joystick updates and release events.
@@ -891,11 +852,11 @@ final class PetScene: NSObject, ObservableObject {
             if intent == .attention || intent == .perform(.bark) { return "忽略自身叫声回音" }
         }
         guard placed else { return "未执行：尚未放置宠物" }
+        if case .library = intent, !petKind.supportsLibrary { return "未执行：史宾格暂不支持动作库" }
         guard let behavior = PetCommandRouter.resolve(intent, profile: profile) else { return "未执行：骨骼或物种不支持该动作" }
         if case .vocalize(let sound) = behavior, sound == .meow || sound == .chirp {
             return "未执行：该物种的声画资源尚未安装"
         }
-        if case .library = behavior, !petKind.supportsLibrary { return "未执行：史宾格暂不支持动作库" }
         if case .library = behavior, !bankEnabled { return "未执行：动作库已关闭" }
         if case .come = behavior, navigationEnabled, !canNavigate {
             stopCommand(message: navigationHint)
@@ -1269,8 +1230,7 @@ extension PetScene {
         guard fetchEnabled, ballAvailable else { return }
         guard #available(iOS 26.0, *), placed, companionSessionActive, hasNavigationHardware,
               let frame = view.session.currentFrame, ownerLocation(at: CACurrentMediaTime()) != nil,
-              let anchor, profile.species == .dog,
-              PetCommandRouter.resolve(.library(.fetch), profile: profile) != nil else {
+              let anchor, profile.supportsFetch else {
             status = "捡球需要 iOS 26、LiDAR 与已扫描地面"
             return
         }
@@ -1845,7 +1805,7 @@ private extension PetScene {
                     let steering = steerToward(atan2(delta.x,delta.y),dt: dt)
                     let speed = PetAction.walk.speed
                     let step = gait.step(remaining: distance,yawError: steering.error,delta: dt,cruise: speed)
-                    playback?.speed = max(steering.error >= 0.12 ? 0.28 : 0.08,gait.speed / speed)
+                    playback?.speed = max(steering.error >= 0.12 ? 0.28 : 0.08,gait.speed / petKind.nativeSpeed(running: false))
                     let decision = navigationTicket.advance(id,on: map.grid,age: age,tracking: anchor?.isAnchored == true,
                                                             from: dog,toward: point,length: step,allowUnknown: optimistic)
                     switch decision {

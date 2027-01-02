@@ -1,18 +1,62 @@
-name: iOS build check
+name: AR Pet unsigned verification
 on:
   workflow_dispatch:
+  workflow_call:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install XcodeGen
-        run: command -v xcodegen || brew install xcodegen
-      - name: Extract bundled assets
-        run: unzip -q Assets-part1.zip && unzip -q Assets-part2.zip && unzip -q Assets-part3.zip
-      - name: Generate project
-        run: xcodegen generate
-      - name: Build unsigned simulator app
-        run: xcodebuild -project ARPetDemo.xcodeproj -scheme ARPetDemo -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check both AR Pet histories and source revision
+        run: |
+          bash scripts/check-baseline.sh
+          xcodebuild -version
+          swiftc --version
+
+      - name: Run seven Swift suites
+        run: bash scripts/test-swift.sh
+
+      - name: Install pinned universal XcodeGen binary (no Homebrew)
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error --retry 2 --max-time 60 https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          echo "a2e905fb68446e9bb4008cdfe2e13e3f176d0cbcca828b71770f8e53fca91b73  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
+          echo "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin/xcodegen" --version
+
+      - name: Generate project and verify both dogs
+        run: |
+          set -euo pipefail
+          unzip -q Assets-part1.zip
+          unzip -q Assets-part2.zip
+          xcodegen generate
+
+      - name: Build and verify simulator Debug
+        run: |
+          set -euo pipefail
+          xcodebuild -quiet -project ARPetDemo.xcodeproj -scheme ARPetDemo \
+            -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/check-sim" CODE_SIGNING_ALLOWED=NO build
+          python3 scripts/verify-bundle.py "$RUNNER_TEMP/check-sim/Build/Products/Debug-iphonesimulator/ARPetDemo.app"
+
+      - name: Build and verify device Release without signing
+        run: |
+          set -euo pipefail
+          xcodebuild -quiet -project ARPetDemo.xcodeproj -scheme ARPetDemo \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/check-device" CODE_SIGNING_ALLOWED=NO build
+          python3 scripts/verify-bundle.py "$RUNNER_TEMP/check-device/Build/Products/Release-iphoneos/ARPetDemo.app"
