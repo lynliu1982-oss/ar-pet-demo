@@ -73,6 +73,17 @@ def main():
                 assert sha(layer)==spec["original_sha256"], "Unexpected spaniel source layer"
                 fixed=patch(layer,base64.b64decode(spec["delta"]))
                 assert sha(fixed)==spec["patched_sha256"], "Spaniel material patch mismatch"
+                # RealityKit receives separate image resources as well as the
+                # skinned USDZ. This avoids relying on the USD importer for
+                # the coat material. The patched layer excludes loose fur
+                # meshes that produced broken dark geometry on device.
+                for member, digest in {
+                    "0/spaniel-coat.jpg": "cabba2aa5f7864e0df95c1f0ac87fe178fd87153837813a645ba90fe0dda7a35",
+                    "0/spaniel-normal.jpg": "67555cc201e64e124dbecdf3244dba94ef019db8f512e4f8ecb00ad1d9b44d6a",
+                }.items():
+                    image=source.read(member)
+                    assert sha(image)==digest, "Spaniel texture mismatch"
+                    (ASSETS/pathlib.PurePosixPath(member).name).write_bytes(image)
                 tmp=target.with_suffix(".usdz.tmp")
                 with zipfile.ZipFile(tmp,"w") as output:
                     add_aligned(output,root,fixed)
