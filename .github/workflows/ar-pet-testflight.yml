@@ -14,12 +14,12 @@ concurrency:
   cancel-in-progress: false
 jobs:
   verify-source:
-    if: ${{ github.repository == 'lynliu1982-oss/ar-pet-demo' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish }}
+    if: ${{ github.repository == 'lynliu-apps/ar-pet-demo' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish }}
     uses: ./.github/workflows/build.yml
 
   release-ar-pet:
     needs: verify-source
-    if: ${{ needs.verify-source.result == 'success' && github.repository == 'lynliu1982-oss/ar-pet-demo' && github.ref == 'refs/heads/main' && inputs.publish }}
+    if: ${{ needs.verify-source.result == 'success' && github.repository == 'lynliu-apps/ar-pet-demo' && github.ref == 'refs/heads/main' && inputs.publish }}
     outputs:
       build_number: ${{ steps.build_number.outputs.number }}
     runs-on: macos-26-intel
