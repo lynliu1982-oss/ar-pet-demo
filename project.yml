@@ -7,7 +7,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "25"
+    CURRENT_PROJECT_VERSION: "26"
 targets:
   ARPetDemo:
     type: application
@@ -24,6 +24,8 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: AR Pet Demo
         INFOPLIST_KEY_NSCameraUsageDescription: Place and interact with a virtual dog in your real surroundings.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Listen to spoken pet commands in AR. Turn the microphone off anytime.
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Recognize pet commands on this device without sending audio to our server.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
